@@ -227,7 +227,7 @@ try {
     preview: false,
   });
   assert.match(agyFullHtml, /Open agy TUI/);
-  assert.doesNotMatch(agyFullHtml, /Export HTML/);
+  assert.match(agyFullHtml, /Export HTML/);
 
   const piFullHtml = render(Thread, {
     detail: { ...detail, engine: null },

@@ -526,16 +526,14 @@ export function Thread({
                 >
                   ⛭ {detail.engine === "agy" ? "Open agy TUI" : "Open TUI"}
                 </button>
-                {detail.engine !== "agy" && (
-                  <button
-                    className={`export-btn ${exporting ? "busy" : ""}`}
-                    onClick={doExport}
-                    disabled={exporting}
-                    title="Export this session to HTML (pi --export) and open it"
-                  >
-                    {exporting ? "Exporting…" : "⬇ Export HTML"}
-                  </button>
-                )}
+                <button
+                  className={`export-btn ${exporting ? "busy" : ""}`}
+                  onClick={doExport}
+                  disabled={exporting}
+                  title="Export this session to HTML (pi --export) and open it"
+                >
+                  {exporting ? "Exporting…" : "⬇ Export HTML"}
+                </button>
               </div>}
             </div>
             {exportMsg && <div className="export-msg">{exportMsg}</div>}

@@ -682,6 +682,233 @@ pub fn parse_agy_step(v: &Value) -> Option<Entry> {
     }
 }
 
+/// Converts an Antigravity `transcript.jsonl` file into a temporary Pi Session v3
+/// JSONL file so `pi --export` can render it into HTML, returning the conversation ID.
+pub fn write_agy_as_pi_jsonl(session_path: &str, out_jsonl: &Path) -> Result<String, String> {
+    use std::collections::VecDeque;
+    use std::io::{BufRead, BufReader};
+
+    let conv_id = conversation_id_from_path(session_path)
+        .unwrap_or_else(|| "agy-session".to_string());
+    let cwd = lookup_workspace_cwd(&conv_id).unwrap_or_default();
+
+    let file = std::fs::File::open(session_path)
+        .map_err(|e| format!("Failed to open AGY transcript {session_path}: {e}"))?;
+    let reader = BufReader::new(file);
+
+    let mut created_iso = String::new();
+    let mut prev_id: Option<String> = None;
+    let mut pending_tools: VecDeque<(String, String)> = VecDeque::new();
+    let mut lines_out: Vec<String> = Vec::new();
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if created_iso.is_empty() {
+            if let Some(ts) = v
+                .get("created_at")
+                .or_else(|| v.get("timestamp"))
+                .and_then(Value::as_str)
+            {
+                created_iso = ts.to_string();
+            }
+        }
+        let Some(mut entry) = parse_agy_step(&v) else {
+            continue;
+        };
+
+        if entry.role.as_deref() == Some("assistant") {
+            for block in &entry.content {
+                if let ContentBlock::ToolCall { id, name, .. } = block {
+                    pending_tools.push_back((id.clone(), name.clone()));
+                }
+            }
+        } else if entry.role.as_deref() == Some("toolResult") {
+            if let Some((call_id, tool_name)) = pending_tools.pop_front() {
+                entry.tool_call_id = Some(call_id);
+                entry.tool_name = Some(tool_name);
+            }
+        }
+
+        let ts = entry.ts.clone().unwrap_or_default();
+        let pi_entry: Option<Value> = match entry.role.as_deref() {
+            Some("user") => {
+                let blocks: Vec<Value> = entry
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } => {
+                            Some(serde_json::json!({ "type": "text", "text": text }))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if blocks.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::json!({
+                        "type": "message",
+                        "id": entry.id,
+                        "parentId": prev_id,
+                        "timestamp": ts,
+                        "message": {
+                            "role": "user",
+                            "content": blocks,
+                        }
+                    }))
+                }
+            }
+            Some("assistant") => {
+                let blocks: Vec<Value> = entry
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Thinking { thinking } => {
+                            Some(serde_json::json!({ "type": "thinking", "thinking": thinking }))
+                        }
+                        ContentBlock::ToolCall { id, name, arguments } => {
+                            let args_obj = serde_json::from_str::<Value>(arguments)
+                                .ok()
+                                .filter(|val| val.is_object())
+                                .unwrap_or_else(|| serde_json::json!({ "raw": arguments }));
+                            Some(serde_json::json!({
+                                "type": "toolCall",
+                                "id": id,
+                                "name": name,
+                                "arguments": args_obj,
+                            }))
+                        }
+                        ContentBlock::Text { text } => {
+                            Some(serde_json::json!({ "type": "text", "text": text }))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if blocks.is_empty() {
+                    None
+                } else {
+                    let in_tok = v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let out_tok = v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cache_tok = v
+                        .get("cache_read_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let model = v
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .or(entry.model.as_deref())
+                        .unwrap_or("gemini");
+                    Some(serde_json::json!({
+                        "type": "message",
+                        "id": entry.id,
+                        "parentId": prev_id,
+                        "timestamp": ts,
+                        "message": {
+                            "role": "assistant",
+                            "provider": "google",
+                            "model": model,
+                            "content": blocks,
+                            "usage": {
+                                "input": in_tok,
+                                "output": out_tok,
+                                "cacheRead": cache_tok,
+                                "cacheWrite": 0,
+                                "totalTokens": in_tok + out_tok,
+                            }
+                        }
+                    }))
+                }
+            }
+            Some("toolResult") => {
+                let blocks: Vec<Value> = entry
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } => {
+                            Some(serde_json::json!({ "type": "text", "text": text }))
+                        }
+                        ContentBlock::Image { mime_type } => {
+                            Some(serde_json::json!({ "type": "text", "text": format!("[image: {mime_type}]") }))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Some(serde_json::json!({
+                    "type": "message",
+                    "id": entry.id,
+                    "parentId": prev_id,
+                    "timestamp": ts,
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": entry.tool_call_id.unwrap_or_default(),
+                        "toolName": entry.tool_name.unwrap_or_else(|| "tool".into()),
+                        "isError": entry.is_error.unwrap_or(false),
+                        "content": blocks,
+                    }
+                }))
+            }
+            Some("system") => {
+                let text: String = entry
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    Some(serde_json::json!({
+                        "type": "custom_message",
+                        "id": entry.id,
+                        "parentId": prev_id,
+                        "timestamp": ts,
+                        "customType": if entry.is_error == Some(true) { "error" } else { "system" },
+                        "content": text,
+                        "display": true,
+                    }))
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(val) = pi_entry {
+            prev_id = Some(entry.id);
+            lines_out.push(
+                serde_json::to_string(&val)
+                    .map_err(|e| format!("Failed to serialize converted AGY step: {e}"))?,
+            );
+        }
+    }
+
+    let header = serde_json::json!({
+        "type": "session",
+        "version": 3,
+        "id": conv_id,
+        "timestamp": if created_iso.is_empty() { "1970-01-01T00:00:00Z" } else { &created_iso },
+        "cwd": cwd,
+    });
+    let mut output = serde_json::to_string(&header)
+        .map_err(|e| format!("Failed to serialize Pi session header: {e}"))?;
+    output.push('\n');
+    for line in &lines_out {
+        output.push_str(line);
+        output.push('\n');
+    }
+    std::fs::write(out_jsonl, output)
+        .map_err(|e| format!("Failed to write temporary Pi JSONL {}: {e}", out_jsonl.display()))?;
+
+    Ok(conv_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,6 +1041,177 @@ mod tests {
             assert!(cmd.contains("--dangerously-skip-permissions"));
             assert!(cmd.contains("--conversation 'c2ec9bfb-e49a-4d8e-842a-eb9bcbadba07'"));
         }
+    }
+
+    #[test]
+    fn test_write_agy_as_pi_jsonl() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "agy-export-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let conv_id = "11111111-2222-3333-4444-555555555555";
+        let logs_dir = dir
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript = logs_dir.join("transcript.jsonl");
+        let lines = [
+            serde_json::json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-11-01T00:31:16Z",
+                "content": "<USER_REQUEST>\nFix this bug\n</USER_REQUEST>"
+            }),
+            serde_json::json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-01T00:31:17Z",
+                "thinking": "Checking file",
+                "tool_calls": [{ "name": "read_file", "args": { "Path": "test.txt" } }],
+                "content": "Reading file.",
+                "input_tokens": 100,
+                "output_tokens": 25,
+                "cache_read_tokens": 50
+            }),
+            serde_json::json!({
+                "step_index": 2,
+                "type": "CHECKPOINT",
+                "created_at": "2026-11-01T00:31:17Z"
+            }),
+            serde_json::json!({
+                "step_index": 3,
+                "type": "GENERIC",
+                "created_at": "2026-11-01T00:31:18Z",
+                "content": "File body",
+                "status": "DONE"
+            }),
+            serde_json::json!({
+                "step_index": 4,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-11-01T00:31:19Z",
+                "content": "Note from system"
+            }),
+            serde_json::json!({
+                "step_index": 5,
+                "type": "ERROR_MESSAGE",
+                "created_at": "2026-11-01T00:31:20Z",
+                "error": "Something failed"
+            }),
+        ];
+        let content = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&transcript, content).unwrap();
+
+        let out_jsonl = dir.join("converted.jsonl");
+        let out_id = write_agy_as_pi_jsonl(&transcript.to_string_lossy(), &out_jsonl)
+            .expect("conversion should succeed");
+        assert_eq!(out_id, conv_id);
+
+        let parsed: Vec<Value> = std::fs::read_to_string(&out_jsonl)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed[0]["type"], "session");
+        assert_eq!(parsed[0]["version"], 3);
+        assert_eq!(parsed[0]["id"], conv_id);
+        assert_eq!(parsed[0]["timestamp"], "2026-11-01T00:31:16Z");
+
+        assert_eq!(parsed[1]["parentId"], Value::Null);
+        assert_eq!(parsed[1]["message"]["role"], "user");
+        assert_eq!(parsed[1]["message"]["content"][0]["text"], "Fix this bug");
+
+        assert_eq!(parsed[2]["parentId"], "0");
+        assert_eq!(parsed[2]["message"]["role"], "assistant");
+        assert_eq!(parsed[2]["message"]["content"][1]["type"], "toolCall");
+        assert_eq!(parsed[2]["message"]["content"][1]["arguments"]["Path"], "test.txt");
+        assert_eq!(parsed[2]["message"]["usage"]["input"], 100);
+        assert_eq!(parsed[2]["message"]["usage"]["output"], 25);
+        assert_eq!(parsed[2]["message"]["usage"]["cacheRead"], 50);
+
+        // CHECKPOINT (step 2) is skipped without breaking parentId linkage
+        assert_eq!(parsed[3]["id"], "3");
+        assert_eq!(parsed[3]["parentId"], "1");
+        assert_eq!(parsed[3]["message"]["role"], "toolResult");
+        assert_eq!(parsed[3]["message"]["toolCallId"], "call_1_0");
+        assert_eq!(parsed[3]["message"]["toolName"], "read_file");
+
+        assert_eq!(parsed[4]["id"], "4");
+        assert_eq!(parsed[4]["parentId"], "3");
+        assert_eq!(parsed[4]["type"], "custom_message");
+        assert_eq!(parsed[4]["customType"], "system");
+
+        assert_eq!(parsed[5]["id"], "5");
+        assert_eq!(parsed[5]["parentId"], "4");
+        assert_eq!(parsed[5]["type"], "custom_message");
+        assert_eq!(parsed[5]["customType"], "error");
+
+        if let Some(pi_bin) = crate::sessions::resolve_pi_bin() {
+            let out_html = dir.join("exported.html");
+            let status = std::process::Command::new(&pi_bin)
+                .arg("--export")
+                .arg(&out_jsonl)
+                .arg(&out_html)
+                .env("PATH", crate::sessions::full_path())
+                .output()
+                .expect("pi --export should launch");
+            assert!(
+                status.status.success(),
+                "pi --export failed: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+            let html = std::fs::read_to_string(&out_html).unwrap();
+            let marker = "<script id=\"session-data\" type=\"application/json\">";
+            let start = html.find(marker).expect("session-data script tag present") + marker.len();
+            let end = start + html[start..].find("</script>").expect("closing script tag");
+            let b64 = html[start..end].trim();
+            let decoded = decode_base64_for_test(b64);
+            let session_data: Value =
+                serde_json::from_slice(&decoded).expect("decoded session-data should be JSON");
+            assert_eq!(session_data["header"]["id"], conv_id);
+            assert_eq!(session_data["leafId"], "5");
+            assert_eq!(session_data["entries"].as_array().unwrap().len(), 5);
+            let session_json_str = String::from_utf8(decoded).unwrap();
+            assert!(session_json_str.contains("Fix this bug"));
+            assert!(session_json_str.contains("Reading file."));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn decode_base64_for_test(input: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(input.len() * 3 / 4);
+        let mut buf: u32 = 0;
+        let mut bits: u8 = 0;
+        for b in input.bytes() {
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+                other => panic!("unexpected base64 byte: {other}"),
+            };
+            buf = (buf << 6) | u32::from(val);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xff) as u8);
+            }
+        }
+        out
     }
 }
 

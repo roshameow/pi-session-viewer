@@ -145,17 +145,39 @@ fn export_session_html_sync(session_path: &str) -> Result<String, String> {
     } else {
         std::path::PathBuf::from(&home)
     };
-    let id = sessions::session_id(session_path).unwrap_or_else(|| "session".into());
+    let is_agy = agy::is_agy_path(session_path);
+    let mut temp_jsonl: Option<std::path::PathBuf> = None;
+    let (id, export_input) = if is_agy {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "pi-agy-export-{}-{nanos}.jsonl",
+            std::process::id()
+        ));
+        let conv_id = agy::write_agy_as_pi_jsonl(session_path, &tmp)?;
+        let input = tmp.to_string_lossy().to_string();
+        temp_jsonl = Some(tmp);
+        (conv_id, input)
+    } else {
+        let id = sessions::session_id(session_path).unwrap_or_else(|| "session".into());
+        (id, session_path.to_string())
+    };
     let short: String = id.chars().take(8).collect();
-    let out = out_dir.join(format!("pi-session-{short}.html"));
+    let prefix = if is_agy { "agy-session" } else { "pi-session" };
+    let out = out_dir.join(format!("{prefix}-{short}.html"));
 
     let result = std::process::Command::new(&bin)
         .arg("--export")
-        .arg(session_path)
+        .arg(&export_input)
         .arg(&out)
         .env("PATH", sessions::full_path())
-        .output()
-        .map_err(|e| format!("Failed to run pi --export: {e}"))?;
+        .output();
+    if let Some(tmp) = temp_jsonl {
+        let _ = std::fs::remove_file(tmp);
+    }
+    let result = result.map_err(|e| format!("Failed to run pi --export: {e}"))?;
     if !result.status.success() {
         return Err(format!(
             "pi --export failed: {}",
