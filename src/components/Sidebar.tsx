@@ -291,10 +291,13 @@ export const Sidebar = React.memo(function Sidebar({
     return { mainPaths, sessionsByPath };
   }, [sessions]);
 
-  const { mainSessions, childrenMap, subagents } = useMemo(() => {
+  const { mainSessions, childrenMap, subagents, mainRmuxCount, mainTermCount, subRmuxCount } = useMemo(() => {
     const main: SessionMeta[] = [];
     const children = new Map<string, SessionMeta[]>();
     const subs: SessionMeta[] = [];
+    let mainRmuxCount = 0;
+    let mainTermCount = 0;
+    let subRmuxCount = 0;
     const q = sessionQuery.trim().toLowerCase();
     const match = (s: SessionMeta) =>
       !q ||
@@ -307,16 +310,19 @@ export const Sidebar = React.memo(function Sidebar({
       if (!match(s)) continue;
       if (!s.isSubagent) {
         main.push(s);
+        if (s.inRmux && !s.rmuxDead) mainRmuxCount++;
+        if ((s.running || s.termAlive) && !s.inRmux) mainTermCount++;
         continue;
       }
       subs.push(s);
+      if (s.inRmux && !s.rmuxDead) subRmuxCount++;
       if (s.parentSessionPath && mainPaths.has(s.parentSessionPath)) {
         const list = children.get(s.parentSessionPath) ?? [];
         list.push(s);
         children.set(s.parentSessionPath, list);
       }
     }
-    return { mainSessions: main, childrenMap: children, subagents: subs };
+    return { mainSessions: main, childrenMap: children, subagents: subs, mainRmuxCount, mainTermCount, subRmuxCount };
   }, [sessions, sessionQuery, mainPaths]);
 
   const visibleMain = useMemo(() => sessionPage(mainSessions, mainLimit, selectedSessionPath),
@@ -556,14 +562,14 @@ export const Sidebar = React.memo(function Sidebar({
                 <span className="section-arrow">{collapsedMain ? "▸" : "▾"}</span>
                 <span>Main sessions</span>
                 <span className="section-count">{mainSessions.length}</span>
-                {mainSessions.filter((x) => x.inRmux && !x.rmuxDead).length > 0 && (
+                {mainRmuxCount > 0 && (
                   <span className="mini-chip rmux">
-                    rmux {mainSessions.filter((x) => x.inRmux && !x.rmuxDead).length}
+                    rmux {mainRmuxCount}
                   </span>
                 )}
-                {mainSessions.filter((x) => (x.running || x.termAlive) && !x.inRmux).length > 0 && (
+                {mainTermCount > 0 && (
                   <span className="mini-chip term">
-                    term {mainSessions.filter((x) => (x.running || x.termAlive) && !x.inRmux).length}
+                    term {mainTermCount}
                   </span>
                 )}
               </div>
@@ -651,9 +657,9 @@ export const Sidebar = React.memo(function Sidebar({
                 <span className="section-arrow">{collapsedSub ? "▸" : "▾"}</span>
                 <span>Subagent sessions</span>
                 <span className="section-count">{subagents.length}</span>
-                {subagents.filter((x) => x.inRmux && !x.rmuxDead).length > 0 && (
+                {subRmuxCount > 0 && (
                   <span className="mini-chip rmux">
-                    rmux {subagents.filter((x) => x.inRmux && !x.rmuxDead).length}
+                    rmux {subRmuxCount}
                   </span>
                 )}
               </div>

@@ -164,11 +164,16 @@ fn message_turn_pending(v: &Value) -> Option<bool> {
     }
 }
 
+#[allow(dead_code)]
 fn session_turn_pending(path: &Path) -> Option<bool> {
+    let md = fmetadata(path)?;
+    session_turn_pending_with_md(path, &md)
+}
+
+fn session_turn_pending_with_md(path: &Path, md: &Fmeta) -> Option<bool> {
     use std::io::{Read, Seek, SeekFrom};
     type Cache = HashMap<String, (i64, u64, Option<bool>)>;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let md = fmetadata(path)?;
     let key = path.to_string_lossy().into_owned();
     {
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
@@ -219,12 +224,23 @@ fn main_file_running(path: &Path, map: &HashMap<String, RmuxRuntime>) -> bool {
 fn main_file_running_with_paths(
     path: &Path, map: &HashMap<String, RmuxRuntime>, registered_paths: &HashSet<String>,
 ) -> bool {
+    let Some(md) = fmetadata(path) else { return false; };
+    main_file_running_with_md(path, &md, map, registered_paths)
+}
+
+fn main_file_running_with_md(
+    path: &Path, md: &Fmeta, map: &HashMap<String, RmuxRuntime>, registered_paths: &HashSet<String>,
+) -> bool {
     let key = path.to_string_lossy();
     let live = map.get(key.as_ref()).map(|rt| rt.pi_alive)
         .unwrap_or_else(|| registered_paths.contains(key.as_ref()).then_some(true));
-    let fresh = session_file_running(path);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let fresh = md.mtime >= 0 && now.saturating_sub(md.mtime) < RUNNING_FRESH_SECS as i64;
     if live == Some(false) || (live.is_none() && !fresh) { return false; }
-    inferred_main_running(live, session_turn_pending(path), fresh)
+    inferred_main_running(live, session_turn_pending_with_md(path, md), fresh)
 }
 
 #[derive(Serialize, Clone)]
@@ -464,7 +480,8 @@ pub fn list_projects() -> Vec<Project> {
             let cwd = decode_dir_name(&name);
             if let Ok(fd) = fs::read_dir(&path) {
                 for f in fd.flatten() {
-                    if !f.path().is_file() {
+                    let fpath = f.path();
+                    if !fpath.is_file() {
                         continue;
                     }
                     let fname = f.file_name().to_string_lossy().to_string();
@@ -472,55 +489,48 @@ pub fn list_projects() -> Vec<Project> {
                         continue;
                     }
                     count += 1;
-                    if fname.contains("subagent-task-") {
+                    let is_mirror = fname.contains("subagent-task-");
+                    if is_mirror {
                         sub_count += 1;
                     }
-                    // running detection (dedupe mirror/real by uuid)
-                    let header = first_line(&f.path()).and_then(|l| {
-                        serde_json::from_str::<Value>(&l).ok()
-                    });
-                    if let Some(h) = &header {
-                        if let Some(u) = h.get("id").and_then(|x| x.as_str()) {
-                            // Count location independently of metadata scan order:
-                            // either a real file or its later mirror may own the pane.
-                            rmux_count.observe(u, f.path().to_string_lossy().as_ref(), rmux_map);
-                            if seen_uuids.insert(u.to_string()) {
-                                if let Some(tasks) = task_by_uuid.get(u) {
-                                    // Task activity and rmux location are independent.
-                                    let is_running = tasks.iter().any(|t| alive.contains(t));
-                                    if is_running {
-                                        running_count += 1;
-                                    }
-                                } else {
-                                    // main session
-                                    if main_file_running_with_paths(&f.path(), rmux_map, &evidence.registered_paths) {
-                                        running_count += 1;
-                                    }
+                    let Some(md) = fmetadata(&fpath) else {
+                        continue;
+                    };
+                    if md.mtime > updated {
+                        updated = md.mtime;
+                    }
+                    let (header_id, header_cwd) = if is_mirror {
+                        let info = cached_mirror_info(&fpath, &md);
+                        (info.id, info.cwd)
+                    } else {
+                        let info = cached_header_info(&fpath, &md);
+                        (info.id, info.cwd)
+                    };
+                    if let Some(u) = header_id.as_deref() {
+                        // Count location independently of metadata scan order:
+                        // either a real file or its later mirror may own the pane.
+                        rmux_count.observe(u, fpath.to_string_lossy().as_ref(), rmux_map);
+                        if seen_uuids.insert(u.to_string()) {
+                            if let Some(tasks) = task_by_uuid.get(u) {
+                                // Task activity and rmux location are independent.
+                                let is_running = tasks.iter().any(|t| alive.contains(t));
+                                if is_running {
+                                    running_count += 1;
                                 }
-                            }
-                        }
-                        // best-effort real cwd from newest session header
-                        if let Some(c) = h.get("cwd").and_then(|x| x.as_str()) {
-                            let mt = f
-                                .metadata()
-                                .ok()
-                                .and_then(|m| m.modified().ok())
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs() as i64)
-                                .unwrap_or(0);
-                            if best_cwd.as_ref().map(|(bm, _)| mt > *bm).unwrap_or(true) {
-                                best_cwd = Some((mt, c.to_string()));
+                            } else if main_file_running_with_md(
+                                &fpath,
+                                &md,
+                                rmux_map,
+                                &evidence.registered_paths,
+                            ) {
+                                running_count += 1;
                             }
                         }
                     }
-                    if let Ok(md) = f.metadata() {
-                        if let Ok(mt) = md.modified() {
-                            if let Ok(secs) = mt.duration_since(std::time::UNIX_EPOCH) {
-                                let s = secs.as_secs() as i64;
-                                if s > updated {
-                                    updated = s;
-                                }
-                            }
+                    // best-effort real cwd from newest session header
+                    if let Some(c) = header_cwd {
+                        if best_cwd.as_ref().map(|(bm, _)| md.mtime > *bm).unwrap_or(true) {
+                            best_cwd = Some((md.mtime, c));
                         }
                     }
                 }
@@ -776,6 +786,119 @@ pub fn session_id(path: &str) -> Option<String> {
 // Cached indexes (rebuilt only when files change, so the 10s UI poll is cheap)
 // ---------------------------------------------------------------------------
 
+fn abs_cache_key(p: &Path) -> Option<PathBuf> {
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else {
+        std::env::current_dir().ok().map(|cwd| cwd.join(p))
+    }
+}
+
+#[derive(Clone, Default)]
+struct HeaderInfo {
+    id: Option<String>,
+    cwd: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct MirrorInfo {
+    id: Option<String>,
+    cwd: Option<String>,
+    first_msg: Option<String>,
+}
+
+fn cached_header_info(path: &Path, md: &Fmeta) -> HeaderInfo {
+    type HeaderCache = HashMap<PathBuf, ((i64, u64), HeaderInfo)>;
+    static HEADER_CACHE: OnceLock<Mutex<HeaderCache>> = OnceLock::new();
+    let Some(key) = abs_cache_key(path) else {
+        return HeaderInfo::default();
+    };
+    {
+        let cache = HEADER_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        if let Some((stamp, info)) = cache.get(&key) {
+            if *stamp == (md.mtime, md.size) {
+                return info.clone();
+            }
+        }
+    }
+    let mut info = HeaderInfo::default();
+    if let Some(line) = first_line(path) {
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            info.id = v.get("id").and_then(|x| x.as_str()).map(str::to_string);
+            info.cwd = v.get("cwd").and_then(|x| x.as_str()).map(str::to_string);
+        }
+    }
+    if info.id.is_some() {
+        let mut cache = HEADER_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        if cache.len() >= 32_768 {
+            cache.clear();
+        }
+        cache.insert(key, ((md.mtime, md.size), info.clone()));
+    }
+    info
+}
+
+fn cached_mirror_info(path: &Path, md: &Fmeta) -> MirrorInfo {
+    type MirrorCache = HashMap<PathBuf, ((i64, u64), MirrorInfo)>;
+    static MIRROR_CACHE: OnceLock<Mutex<MirrorCache>> = OnceLock::new();
+    let Some(key) = abs_cache_key(path) else {
+        return MirrorInfo::default();
+    };
+    {
+        let cache = MIRROR_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        if let Some((stamp, info)) = cache.get(&key) {
+            if *stamp == (md.mtime, md.size) {
+                return info.clone();
+            }
+        }
+    }
+    let mut info = MirrorInfo::default();
+    if let Ok(file) = fs::File::open(path) {
+        use std::io::{BufRead, BufReader, Read};
+        let mut reader = BufReader::with_capacity(4 * 1024, file.take(16384));
+        let mut row = Vec::new();
+        for _ in 0..=20 {
+            row.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut row) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&row);
+            let line = text.lines().next().unwrap_or("");
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                "session" if info.id.is_none() => {
+                    info.id = v.get("id").and_then(|x| x.as_str()).map(str::to_string);
+                    info.cwd = v.get("cwd").and_then(|x| x.as_str()).map(str::to_string);
+                }
+                "message" if info.first_msg.is_none() => {
+                    if let Some(m) = v.get("message") {
+                        if m.get("role").and_then(|x| x.as_str()) == Some("user") {
+                            info.first_msg = text_of_message(m, 400);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if info.id.is_some() && info.first_msg.is_some() {
+                break;
+            }
+        }
+    }
+    if info.id.is_some() {
+        let mut cache = MIRROR_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        if cache.len() >= 32_768 {
+            cache.clear();
+        }
+        cache.insert(key, ((md.mtime, md.size), info.clone()));
+    }
+    info
+}
+
 fn newest_mtime_secs(dir: &Path) -> u64 {
     let mut newest = 0u64;
     if let Ok(rd) = fs::read_dir(dir) {
@@ -784,6 +907,10 @@ fn newest_mtime_secs(dir: &Path) -> u64 {
             if p.is_dir() {
                 if let Ok(sub) = fs::read_dir(&p) {
                     for f in sub.flatten() {
+                        let fp = f.path();
+                        if fp.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                            continue;
+                        }
                         if let Ok(md) = f.metadata() {
                             if let Ok(mt) = md.modified() {
                                 if let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH) {
@@ -793,10 +920,15 @@ fn newest_mtime_secs(dir: &Path) -> u64 {
                         }
                     }
                 }
-            } else if let Ok(md) = e.metadata() {
-                if let Ok(mt) = md.modified() {
-                    if let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH) {
-                        newest = newest.max(d.as_secs());
+            } else {
+                if p.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                if let Ok(md) = e.metadata() {
+                    if let Ok(mt) = md.modified() {
+                        if let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH) {
+                            newest = newest.max(d.as_secs());
+                        }
                     }
                 }
             }
@@ -855,70 +987,85 @@ fn build_subagent_index() -> SubIdx {
     // id and would wrongly flag the parent session as a subagent. A legit
     // subagent creates its own session file at the same moment as the mirror.
     let mut session_created: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-    if let Ok(rd) = fs::read_dir(sessions_dir()) {
-        for e in rd.flatten() {
-            if let Ok(fd) = fs::read_dir(e.path()) {
-                for f in fd.flatten() {
-                    let name = f.file_name().to_string_lossy().to_string();
-                    if !name.ends_with(".jsonl") || name.contains("subagent-task-") {
-                        continue;
-                    }
-                    if let Some(line) = first_line(&f.path()) {
-                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                            if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
-                                let created = fmetadata(&f.path())
-                                    .map(|m| m.created)
-                                    .unwrap_or(0);
-                                session_created.entry(id.to_string()).or_insert(created);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
     // 预扫描:每个 id 被 agent-log/mirror 首次认领的时间(取最早)。
     // 一个 id 只有在其会话文件创建时刻附近没有任何 log 认领、而首次认领
     // 发生在很久之后时,才是"被污染的主会话"——这要求全量 min,不能只看
     // 当前这条 log(否则 resume 的子代理——新镜像头 id 是旧会话、创建时间
     // 远晚——会被误杀)。
     let mut first_log_created: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-    {
-        let mut claim = |id: &str, c: i64| {
-            match first_log_created.get(id) {
-                Some(ex) if *ex <= c => {}
-                _ => { first_log_created.insert(id.to_string(), c); }
-            }
-        };
-        let logs_dir = pi_agent_dir().join("agent-logs");
-        if let Ok(fd) = fs::read_dir(&logs_dir) {
-            for f in fd.flatten() {
-                let name = f.file_name().to_string_lossy().to_string();
-                if !name.starts_with("task-") || !name.ends_with(".jsonl") { continue; }
-                let (session_id, _) = agent_log_preamble(&f.path());
-                if let Some(id) = session_id {
-                    claim(&id, fmetadata(&f.path()).map(|m| m.created).unwrap_or(0));
-                }
+    let mut claim = |id: &str, c: i64| {
+        match first_log_created.get(id) {
+            Some(ex) if *ex <= c => {}
+            _ => {
+                first_log_created.insert(id.to_string(), c);
             }
         }
-        if let Ok(rd) = fs::read_dir(sessions_dir()) {
-            for e in rd.flatten() {
-                if let Ok(fd) = fs::read_dir(e.path()) {
-                    for f in fd.flatten() {
-                        let name = f.file_name().to_string_lossy().to_string();
-                        if !name.contains("subagent-task-") || !name.ends_with(".jsonl") { continue; }
-                        if let Some(line) = first_line(&f.path()) {
-                            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                                if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
-                                    claim(id, fmetadata(&f.path()).map(|m| m.created).unwrap_or(0));
-                                }
-                            }
+    };
+
+    // Single pass over agent-logs
+    let mut log_entries: Vec<(Option<String>, String, Option<String>, i64)> = Vec::new();
+    let logs_dir = pi_agent_dir().join("agent-logs");
+    if let Ok(fd) = fs::read_dir(&logs_dir) {
+        for f in fd.flatten() {
+            let name = f.file_name().to_string_lossy().to_string();
+            if !name.starts_with("task-") || !name.ends_with(".jsonl") {
+                continue;
+            }
+            let fpath = f.path();
+            let Some(md) = fmetadata(&fpath) else {
+                continue;
+            };
+            let (session_id, parent_id) = agent_log_preamble(&fpath);
+            if let Some(id) = session_id {
+                claim(&id, md.created);
+                let task_id = name
+                    .strip_prefix("task-")
+                    .and_then(|s| s.strip_suffix(".jsonl"))
+                    .map(|s| s.to_string());
+                log_entries.push((task_id, id, parent_id, md.mtime));
+            }
+        }
+    }
+
+    // Single pass over sessions_dir (normal files + mirrors)
+    let mut mirror_entries: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(sessions_dir()) {
+        for e in rd.flatten() {
+            let path = e.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Ok(fd) = fs::read_dir(&path) {
+                for f in fd.flatten() {
+                    let name = f.file_name().to_string_lossy().to_string();
+                    if !name.ends_with(".jsonl") {
+                        continue;
+                    }
+                    let fpath = f.path();
+                    let Some(md) = fmetadata(&fpath) else {
+                        continue;
+                    };
+                    if !name.contains("subagent-task-") {
+                        let info = cached_header_info(&fpath, &md);
+                        if let Some(id) = info.id {
+                            session_created.entry(id).or_insert(md.created);
+                        }
+                    } else {
+                        let info = cached_mirror_info(&fpath, &md);
+                        if let Some(id) = info.id {
+                            claim(&id, md.created);
+                            mirror_entries.push((
+                                id,
+                                task_id_from_filename(&name),
+                                info.first_msg,
+                            ));
                         }
                     }
                 }
             }
         }
     }
+
     // corrupted: id 的会话文件存在,且它被 log/mirror 首次认领的时间
     // 晚于会话创建 >2 分钟 → 这是真正的主会话(用户会话),任何 log/mirror
     // 声称它是子代理都是 buggy reload 的污染。
@@ -928,109 +1075,38 @@ fn build_subagent_index() -> SubIdx {
             _ => false,
         }
     };
-    // 1) agent-logs/task-<taskId>.jsonl first line -> session uuid
-    let logs = pi_agent_dir().join("agent-logs");
-    if let Ok(fd) = fs::read_dir(&logs) {
-        for f in fd.flatten() {
-            let name = f.file_name().to_string_lossy().to_string();
-            if !name.starts_with("task-") || !name.ends_with(".jsonl") {
-                continue;
-            }
-            let task_id = name
-                .strip_prefix("task-")
-                .and_then(|s| s.strip_suffix(".jsonl"))
-                .map(|s| s.to_string());
-            let (session_id, parent_id) = agent_log_preamble(&f.path());
-            if let Some(id) = session_id {
-                if corrupted_log(&id) {
-                    continue; // corrupted log: session id is a main session
-                }
-                if let Some(t) = &task_id {
-                    by_uuid.entry(id.clone()).or_default().push(t.clone());
-                } else {
-                    by_uuid.entry(id.clone()).or_default();
-                }
-                if let Some(parent) = parent_id {
-                    let mtime = fmetadata(&f.path()).map(|m| m.mtime).unwrap_or(0);
-                    record_parent_claim(&mut parent_claims, id, mtime, parent);
-                }
+
+    for (task_id, id, parent_id, mtime) in log_entries {
+        if corrupted_log(&id) {
+            continue; // corrupted log: session id is a main session
+        }
+        if let Some(t) = &task_id {
+            by_uuid.entry(id.clone()).or_default().push(t.clone());
+        } else {
+            by_uuid.entry(id.clone()).or_default();
+        }
+        if let Some(parent) = parent_id {
+            record_parent_claim(&mut parent_claims, id, mtime, parent);
+        }
+    }
+
+    for (id, task_id, first_msg) in mirror_entries {
+        if corrupted_log(&id) {
+            continue; // corrupted mirror: header id is a main session
+        }
+        if let Some(t) = &task_id {
+            by_uuid.entry(id.clone()).or_default().push(t.clone());
+        } else {
+            by_uuid.entry(id.clone()).or_default();
+        }
+        if let Some(fm) = first_msg {
+            let list = match_text_by_uuid.entry(id).or_default();
+            if !list.contains(&fm) {
+                list.push(fm);
             }
         }
     }
-    // 2) mirror files: header id + taskId + first user message
-    let root = sessions_dir();
-    if let Ok(rd) = fs::read_dir(&root) {
-        for e in rd.flatten() {
-            let path = e.path();
-            if !path.is_dir() {
-                continue;
-            }
-            if let Ok(fd) = fs::read_dir(&path) {
-                for f in fd.flatten() {
-                    let name = f.file_name().to_string_lossy().to_string();
-                    if !name.contains("subagent-task-") || !name.ends_with(".jsonl") {
-                        continue;
-                    }
-                    let task_id = task_id_from_filename(&name);
-                    // 只读头部 16KB(header + first user message),不全文——
-                    // 169+ 个 mirror 全文读是 desktop 卡顿主因(每轮几百 MB)
-                    let mut text = String::new();
-                    if let Ok(file) = fs::File::open(f.path()) {
-                        use std::io::Read;
-                        let mut buf = [0u8; 16384];
-                        if let Ok(n) = file.take(16384).read(&mut buf) {
-                            text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                        }
-                    }
-                    let mut first_msg = None;
-                    for (i, line) in text.lines().enumerate() {
-                        if i > 20 {
-                            break;
-                        }
-                        let Ok(v) = serde_json::from_str::<Value>(line) else {
-                            continue;
-                        };
-                        match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
-                            "session" => {
-                                if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
-                                    if corrupted_log(id) {
-                                        continue; // corrupted mirror: header id is a main session
-                                    }
-                                    if let Some(t) = &task_id {
-                                        by_uuid.entry(id.to_string()).or_default().push(t.clone());
-                                    } else {
-                                        by_uuid.entry(id.to_string()).or_default();
-                                    }
-                                }
-                            }
-                            "message" => {
-                                if let Some(m) = v.get("message") {
-                                    if m.get("role").and_then(|x| x.as_str()) == Some("user")
-                                        && first_msg.is_none()
-                                    {
-                                        first_msg = text_of_message(m, 400);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let (Some(id), Some(fm)) = (
-                        text.lines()
-                            .next()
-                            .and_then(|l| serde_json::from_str::<Value>(l).ok())
-                            .and_then(|v| v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string())),
-                        first_msg,
-                    ) {
-                        match_text_by_uuid
-                            .entry(id)
-                            .or_default()
-                            .push(fm);
-                    }
-                }
-            }
-        }
-    }
+
     let uuids: HashSet<String> = by_uuid.keys().cloned().collect();
     let parent_by_uuid = parent_claims
         .into_iter()
@@ -1370,34 +1446,57 @@ pub fn list_running() -> Vec<RunningSession> {
                     if !fname.ends_with(".jsonl") {
                         continue;
                     }
-                    let spath = path.to_string_lossy().to_string();
-                    // parse_meta is per-file (mtime,size) cached — the 10s poll
-                    // stops re-reading 256KB + re-parsing the head of every
-                    // session file (was ~120MB of disk reads per tick).
-                    let Some(m) = parse_meta(&path, &fname, &running, &sub_uuids, &task_by_uuid, &alive)
-                    else {
+                    let Some(md) = fmetadata(&path) else {
                         continue;
                     };
-                    if m.id.is_empty() || !seen.insert(m.id.clone()) {
+                    let is_mirror = fname.contains("subagent-task-");
+                    let id = if is_mirror {
+                        cached_mirror_info(&path, &md).id
+                    } else {
+                        cached_header_info(&path, &md).id
+                    }
+                    .unwrap_or_default();
+                    if id.is_empty() || !seen.insert(id.clone()) {
                         continue;
                     }
-                    let is_sub = m.is_subagent;
+                    let spath = path.to_string_lossy().to_string();
+                    let is_sub = is_mirror || sub_uuids.contains(&id);
+                    let task_id = if is_sub {
+                        task_id_from_filename(&fname).or_else(|| {
+                            task_by_uuid
+                                .get(&id)
+                                .and_then(|tasks| pick_task(tasks, alive).cloned())
+                        })
+                    } else {
+                        None
+                    };
                     let is_running = if is_sub {
-                        m.task_id
+                        task_id
                             .as_ref()
                             .map(|t| alive.contains(t))
                             .unwrap_or(false)
                     } else {
-                        main_file_running_with_paths(&path, rmux_map, &evidence.registered_paths)
+                        main_file_running_with_md(&path, &md, rmux_map, &evidence.registered_paths)
                     };
                     if !is_running && !running.contains(&spath) {
                         continue;
                     }
+                    let title = parse_meta_with_md(
+                        &path,
+                        &fname,
+                        &md,
+                        &running,
+                        sub_uuids,
+                        task_by_uuid,
+                        alive,
+                    )
+                    .and_then(|m| m.first_message)
+                    .unwrap_or_else(|| "(empty)".into());
                     out.push(RunningSession {
-                        title: m.first_message.unwrap_or_else(|| "(empty)".into()),
+                        title,
                         path: spath,
                         is_subagent: is_sub,
-                        task_id: m.task_id,
+                        task_id,
                         project_key: project_key.clone(),
                     });
                 }
@@ -2119,61 +2218,81 @@ fn rmux_runtime_map_with_evidence(
         }
     }
 
-    // Build id8 -> path, id12 -> path and taskId -> path indexes from one scan of the session dirs.
-    let mut id8_map: HashMap<String, String> = HashMap::new();
-    let mut id12_map: HashMap<String, String> = HashMap::new();
-    let mut task_map: HashMap<String, String> = HashMap::new();
-    if let Ok(root) = fs::read_dir(sessions_dir()) {
-        for dir in root.flatten() {
-            if let Ok(entries) = fs::read_dir(dir.path()) {
-                for f in entries.flatten() {
-                    let name = f.file_name().to_string_lossy().to_string();
-                    if !name.ends_with(".jsonl") {
-                        continue;
-                    }
-                    let p = f.path().to_string_lossy().into_owned();
-                    if name.contains("subagent-") {
-                        // <ts>_subagent-task-<taskId>.jsonl (or _subagent-<taskId>)
-                        let tail = &name[name.rfind("subagent-").unwrap() + "subagent-".len()..];
-                        if let Some(tid) = extract_task_id(tail) {
-                            task_map.entry(tid).or_insert_with(|| p.clone());
+    // Build id8 -> path, id12 -> path and taskId -> path indexes lazily and
+    // cache them by project directory mtimes (only file add/remove changes them).
+    type FilenameMaps = (HashMap<String, String>, HashMap<String, String>, HashMap<String, String>);
+    fn sessions_dir_stamps(root: &Path) -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
+        let mut stamps = Vec::new();
+        let root_mt = fs::metadata(root).ok().and_then(|m| m.modified().ok());
+        stamps.push((root.to_path_buf(), root_mt));
+        if let Ok(rd) = fs::read_dir(root) {
+            for dir in rd.flatten() {
+                let p = dir.path();
+                if p.is_dir() {
+                    let mt = fs::metadata(&p).ok().and_then(|m| m.modified().ok());
+                    stamps.push((p, mt));
+                }
+            }
+        }
+        stamps.sort_by(|a, b| a.0.cmp(&b.0));
+        stamps
+    }
+    fn build_filename_maps(root: &Path) -> FilenameMaps {
+        let mut id8_map: HashMap<String, String> = HashMap::new();
+        let mut id12_map: HashMap<String, String> = HashMap::new();
+        let mut task_map: HashMap<String, String> = HashMap::new();
+        if let Ok(rd) = fs::read_dir(root) {
+            for dir in rd.flatten() {
+                if let Ok(entries) = fs::read_dir(dir.path()) {
+                    for f in entries.flatten() {
+                        let name = f.file_name().to_string_lossy().to_string();
+                        if !name.ends_with(".jsonl") {
+                            continue;
                         }
-                    } else if let Some(pos) = name.find('_') {
-                        // main session: <ts>_<uuid>.jsonl -> id8 from the uuid part
-                        let id_part = &name[pos + 1..];
-                        if id_part.len() >= 13 && id_part.as_bytes()[8] == b'-' {
-                            let id8 = &id_part[..8];
-                            if id8.chars().all(|c| c.is_ascii_hexdigit()) {
-                                // id8 prefix collision (two sessions sharing the
-                                // first 8 chars): keep the freshest mtime — the
-                                // window's pi was created for the most recent one
-                                match id8_map.get(id8) {
-                                    Some(existing) => {
-                                        let new_mt = fmetadata(&f.path()).map(|m| m.mtime).unwrap_or(0);
-                                        let old_mt = fmetadata(Path::new(existing)).map(|m| m.mtime).unwrap_or(0);
-                                        if new_mt > old_mt {
+                        let p = f.path().to_string_lossy().into_owned();
+                        if name.contains("subagent-") {
+                            // <ts>_subagent-task-<taskId>.jsonl (or _subagent-<taskId>)
+                            let tail = &name[name.rfind("subagent-").unwrap() + "subagent-".len()..];
+                            if let Some(tid) = extract_task_id(tail) {
+                                task_map.entry(tid).or_insert_with(|| p.clone());
+                            }
+                        } else if let Some(pos) = name.find('_') {
+                            // main session: <ts>_<uuid>.jsonl -> id8 from the uuid part
+                            let id_part = &name[pos + 1..];
+                            if id_part.len() >= 13 && id_part.as_bytes()[8] == b'-' {
+                                let id8 = &id_part[..8];
+                                if id8.chars().all(|c| c.is_ascii_hexdigit()) {
+                                    // id8 prefix collision (two sessions sharing the
+                                    // first 8 chars): keep the freshest mtime — the
+                                    // window's pi was created for the most recent one
+                                    match id8_map.get(id8) {
+                                        Some(existing) => {
+                                            let new_mt = fmetadata(&f.path()).map(|m| m.mtime).unwrap_or(0);
+                                            let old_mt = fmetadata(Path::new(existing)).map(|m| m.mtime).unwrap_or(0);
+                                            if new_mt > old_mt {
+                                                id8_map.insert(id8.to_string(), p.clone());
+                                            }
+                                        }
+                                        None => {
                                             id8_map.insert(id8.to_string(), p.clone());
                                         }
                                     }
-                                    None => {
-                                        id8_map.insert(id8.to_string(), p.clone());
-                                    }
-                                }
-                                // id12 ("019fec06-2f1", dash at byte 8): window
-                                // names pi-<cwd>-<id12> carry this exactly.
-                                let Some(id12) = id_part.get(..12).filter(|id| {
-                                    id.as_bytes()[9..].iter().all(u8::is_ascii_hexdigit)
-                                }) else { continue };
-                                match id12_map.get(id12) {
-                                    Some(existing) => {
-                                        let new_mt = fmetadata(&f.path()).map(|m| m.mtime).unwrap_or(0);
-                                        let old_mt = fmetadata(Path::new(existing)).map(|m| m.mtime).unwrap_or(0);
-                                        if new_mt > old_mt {
+                                    // id12 ("019fec06-2f1", dash at byte 8): window
+                                    // names pi-<cwd>-<id12> carry this exactly.
+                                    let Some(id12) = id_part.get(..12).filter(|id| {
+                                        id.as_bytes()[9..].iter().all(u8::is_ascii_hexdigit)
+                                    }) else { continue };
+                                    match id12_map.get(id12) {
+                                        Some(existing) => {
+                                            let new_mt = fmetadata(&f.path()).map(|m| m.mtime).unwrap_or(0);
+                                            let old_mt = fmetadata(Path::new(existing)).map(|m| m.mtime).unwrap_or(0);
+                                            if new_mt > old_mt {
+                                                id12_map.insert(id12.to_string(), p.clone());
+                                            }
+                                        }
+                                        None => {
                                             id12_map.insert(id12.to_string(), p.clone());
                                         }
-                                    }
-                                    None => {
-                                        id12_map.insert(id12.to_string(), p.clone());
                                     }
                                 }
                             }
@@ -2182,7 +2301,25 @@ fn rmux_runtime_map_with_evidence(
                 }
             }
         }
+        (id8_map, id12_map, task_map)
     }
+    fn cached_filename_maps() -> FilenameMaps {
+        type MapsCache = Option<(PathBuf, Vec<(PathBuf, Option<std::time::SystemTime>)>, FilenameMaps)>;
+        static MAPS_CACHE: OnceLock<Mutex<MapsCache>> = OnceLock::new();
+        let root = sessions_dir();
+        let stamps = sessions_dir_stamps(&root);
+        let mut cache = MAPS_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        if let Some((prev_root, prev_stamps, maps)) = cache.as_ref() {
+            if *prev_root == root && *prev_stamps == stamps {
+                return maps.clone();
+            }
+        }
+        let maps = build_filename_maps(&root);
+        *cache = Some((root, stamps, maps.clone()));
+        maps
+    }
+    let filename_maps_cell: std::cell::OnceCell<FilenameMaps> = std::cell::OnceCell::new();
+    let get_filename_maps = || filename_maps_cell.get_or_init(cached_filename_maps);
 
     let owned_alive;
     let alive_tasks = match alive {
@@ -2275,7 +2412,7 @@ fn rmux_runtime_map_with_evidence(
         }
         // name-based id12 lookup (option missing or polluted by a foreign pi)
         if let Some(id12) = &win_id12 {
-            if let Some(p) = id12_map.get(id12) {
+            if let Some(p) = get_filename_maps().1.get(id12) {
                 add(p.clone(), target.to_string(), &sess, pid, dead, &mut out);
                 continue;
             }
@@ -2289,14 +2426,14 @@ fn rmux_runtime_map_with_evidence(
         }
         // Open TUI main: window s<id8>
         if let Some(id8) = window_id8(&win) {
-            if let Some(p) = id8_map.get(id8) {
+            if let Some(p) = get_filename_maps().0.get(id8) {
                 add(p.clone(), target.to_string(), &sess, pid, dead, &mut out);
             }
             continue;
         }
         // subagent: window <agent>-<taskId>
         if let Some(tid) = extract_task_id(&win) {
-            if let Some(p) = task_map.get(&tid) {
+            if let Some(p) = get_filename_maps().2.get(&tid) {
                 add(p.clone(), target.to_string(), &sess, pid, dead, &mut out);
                 continue;
             }
@@ -2426,6 +2563,7 @@ fn process_start_epoch(pid: u32) -> Option<i64> {
 
 /// 目录指纹:所有 jsonl 文件的 (mtime,size)。文件内容变化(写入)不更新
 /// 目录 mtime,必须逐文件 stat;258+ 文件的 stat ~10ms,比全扫(4s+)快得多。
+#[allow(dead_code)]
 fn dir_fingerprint(dir: &std::path::Path) -> Option<Vec<(String, i64, u64)>> {
     let mut v = Vec::new();
     for f in fs::read_dir(dir).ok()?.flatten() {
@@ -2468,6 +2606,22 @@ impl SessionListsCache {
     }
 }
 
+fn read_dir_with_meta(dir: &Path) -> Option<(SessionFingerprint, Vec<(String, PathBuf, Fmeta)>)> {
+    let mut fp = Vec::new();
+    let mut jsonls = Vec::new();
+    for f in fs::read_dir(dir).ok()?.flatten() {
+        let path = f.path();
+        let md = fmetadata(&path)?;
+        let fname = f.file_name().to_string_lossy().into_owned();
+        fp.push((fname.clone(), md.mtime, md.size));
+        if fname.ends_with(".jsonl") {
+            jsonls.push((fname, path, md));
+        }
+    }
+    fp.sort();
+    Some((fp, jsonls))
+}
+
 pub fn list_sessions(project_key: &str) -> Vec<SessionMeta> {
     let root = sessions_dir();
     let dir = root.join(project_key);
@@ -2476,9 +2630,10 @@ pub fn list_sessions(project_key: &str) -> Vec<SessionMeta> {
     // Hold the miss gate through collection. No list reader calls list_sessions;
     // equivalent concurrent requests cannot publish duplicate fills.
     let mut cache = LIST_CACHE.get_or_init(|| Mutex::new(SessionListsCache::default())).lock().unwrap();
-    let fp = dir_fingerprint(&dir);
+    let dir_data = read_dir_with_meta(&dir);
+    let fp = dir_data.as_ref().map(|(fp, _)| fp);
     let running = running_set().lock().map(|s| s.clone()).unwrap_or_default();
-    if let Some(result) = cache.get(&source, project_key, fp.as_ref(), &running) { return result; }
+    if let Some(result) = cache.get(&source, project_key, fp, &running) { return result; }
     #[cfg(test)] switching_tests::record("session_miss");
     let mut out = Vec::new();
     let evidence = ListEvidence::read(source.clone(), agent_state_fingerprint());
@@ -2486,41 +2641,88 @@ pub fn list_sessions(project_key: &str) -> Vec<SessionMeta> {
     let rmux_map = &evidence.rmux;
     let (sub_uuids, task_by_uuid, match_text_by_uuid, parent_by_uuid) = &evidence.index;
 
-    if let Ok(fd) = fs::read_dir(&dir) {
-        for f in fd.flatten() {
-            let path = f.path();
-            let fname = f.file_name().to_string_lossy().to_string();
-            if !fname.ends_with(".jsonl") {
+    let mut real_ids: HashSet<String> = HashSet::new();
+    if let Some((_, files)) = &dir_data {
+        let mut mirrors: Vec<&(String, PathBuf, Fmeta)> = Vec::new();
+        let push_meta = |path: &Path, fname: &str, md: &Fmeta, out: &mut Vec<SessionMeta>| -> Option<String> {
+            let mut m = parse_meta_with_md(path, fname, md, &running, &sub_uuids, &task_by_uuid, &alive)?;
+            let id = m.id.clone();
+            let runtime = rmux_map.get(&m.path);
+            apply_rmux_runtime(&mut m, runtime);
+            if m.is_subagent {
+                m.running = running.contains(&m.path);
+                m.sleeping = false;
+                m.interrupted = false;
+                if let Some(tid) = &m.task_id {
+                    match task_status(tid, &alive) {
+                        TaskStatus::Running => m.running = true,
+                        TaskStatus::Sleeping => m.sleeping = true,
+                        TaskStatus::Interrupted => m.interrupted = true,
+                        _ => {}
+                    }
+                }
+                if runtime.is_some_and(RmuxRuntime::is_live) {
+                    m.running = !m.sleeping;
+                    m.interrupted = false;
+                }
+            } else {
+                // An idle TUI may have a location but no active turn.
+                m.running = running.contains(&m.path) || main_file_running_with_md(path, md, rmux_map, &evidence.registered_paths);
+            }
+            out.push(m);
+            Some(id)
+        };
+        for item in files {
+            let (fname, path, md) = item;
+            if fname.contains("subagent-task-") {
+                mirrors.push(item);
                 continue;
             }
-            if let Some(mut m) = parse_meta(&path, &fname, &running, &sub_uuids, &task_by_uuid, &alive) {
-                // The same engine-neutral decoration used by AGY. Pi-specific
-                // busy/sleeping/worker inference below consumes, but does not
-                // define, the location contract.
-                let runtime = rmux_map.get(&m.path);
-                apply_rmux_runtime(&mut m, runtime);
-                if m.is_subagent {
-                    m.running = running.contains(&m.path);
-                    m.sleeping = false;
-                    m.interrupted = false;
-                    if let Some(tid) = &m.task_id {
-                        match task_status(tid, &alive) {
-                            TaskStatus::Running => m.running = true,
-                            TaskStatus::Sleeping => m.sleeping = true,
-                            TaskStatus::Interrupted => m.interrupted = true,
-                            _ => {}
-                        }
-                    }
-                    if runtime.is_some_and(RmuxRuntime::is_live) {
-                        m.running = !m.sleeping;
-                        m.interrupted = false;
-                    }
-                } else {
-                    // An idle TUI may have a location but no active turn.
-                    m.running = running.contains(&m.path) || main_file_running_with_paths(&path, rmux_map, &evidence.registered_paths);
-                }
-                out.push(m);
+            if let Some(id) = push_meta(path, fname, md, &mut out) {
+                real_ids.insert(id);
             }
+        }
+        for (fname, path, md) in mirrors {
+            let info = cached_mirror_info(path, md);
+            if let Some(id) = info.id {
+                if real_ids.contains(&id) {
+                    let spath = path.to_string_lossy().into_owned();
+                    if let Some(runtime) = rmux_map.get(&spath) {
+                        let mut stub = SessionMeta {
+                            path: spath,
+                            id,
+                            cwd: String::new(),
+                            name: None,
+                            first_message: None,
+                            last_message: None,
+                            created_iso: String::new(),
+                            created_at: 0,
+                            updated_at: md.mtime,
+                            model: None,
+                            is_subagent: true,
+                            task_id: None,
+                            parent_session_id: None,
+                            parent_session_path: None,
+                            message_count: 0,
+                            running: false,
+                            sleeping: false,
+                            interrupted: false,
+                            in_rmux: false,
+                            rmux_target: None,
+                            rmux_attached: false,
+                            rmux_dead: false,
+                            rmux_pi_alive: None,
+                            term_alive: false,
+                            size: md.size,
+                            engine: Some("pi".to_string()),
+                        };
+                        apply_rmux_runtime(&mut stub, Some(runtime));
+                        out.push(stub);
+                    }
+                    continue;
+                }
+            }
+            let _ = push_meta(path, fname, md, &mut out);
         }
     }
     // alive terminal pis in this project -> term_alive (chip shows even when
@@ -2590,7 +2792,7 @@ pub fn list_sessions(project_key: &str) -> Vec<SessionMeta> {
     out.sort_by(|a, b| {
         b.updated_at.cmp(&a.updated_at).then_with(|| a.path.cmp(&b.path))
     });
-    if let Some(f) = fp {
+    if let Some((f, _)) = dir_data {
         cache.put(source, project_key, f, running, out.clone());
     }
     out
@@ -2802,9 +3004,23 @@ fn explicit_parent_paths(
     paths
 }
 
+#[allow(dead_code)]
 fn parse_meta(
     path: &Path,
     fname: &str,
+    running: &HashSet<String>,
+    sub_uuids: &HashSet<String>,
+    task_by_uuid: &HashMap<String, Vec<String>>,
+    alive: &HashSet<String>,
+) -> Option<SessionMeta> {
+    let md = fmetadata(path)?;
+    parse_meta_with_md(path, fname, &md, running, sub_uuids, task_by_uuid, alive)
+}
+
+fn parse_meta_with_md(
+    path: &Path,
+    fname: &str,
+    md: &Fmeta,
     running: &HashSet<String>,
     sub_uuids: &HashSet<String>,
     task_by_uuid: &HashMap<String, Vec<String>>,
@@ -2821,16 +3037,14 @@ fn parse_meta(
             .lock()
             .unwrap();
         if let Some((mt, sz, m)) = cache.get(&pstr) {
-            if let Some(md) = fmetadata(path) {
-                if md.mtime == *mt && md.size == *sz {
-                    let mut current = m.clone();
-                    current.running = running.contains(&pstr);
-                    if current.is_subagent {
-                        current.task_id = task_id_from_filename(fname).or_else(|| task_by_uuid
-                            .get(&current.id).and_then(|tasks| pick_task(tasks, alive).cloned()));
-                    }
-                    return Some(current);
+            if md.mtime == *mt && md.size == *sz {
+                let mut current = m.clone();
+                current.running = running.contains(&pstr);
+                if current.is_subagent {
+                    current.task_id = task_id_from_filename(fname).or_else(|| task_by_uuid
+                        .get(&current.id).and_then(|tasks| pick_task(tasks, alive).cloned()));
                 }
+                return Some(current);
             }
         }
     }
@@ -2840,10 +3054,9 @@ fn parse_meta(
         return None;
     }
     let is_sub = fname.contains("subagent-task-") || sub_uuids.contains(&id);
-    let md = fmetadata(path);
-    let mtime = md.as_ref().map(|m| m.mtime).unwrap_or(0);
-    let size = md.as_ref().map(|m| m.size).unwrap_or(0);
-    let last_msg = tail_preview(path, 160);
+    let mtime = md.mtime;
+    let size = md.size;
+    let last_msg = tail_preview_with_size(path, size, 160);
     let spath = path.to_string_lossy().to_string();
     let task_id = if is_sub {
         task_id_from_filename(fname).or_else(|| {
@@ -2889,8 +3102,8 @@ fn parse_meta(
         .insert(
             pstr,
             (
-                md.as_ref().map(|m| m.mtime).unwrap_or(mtime),
-                md.as_ref().map(|m| m.size).unwrap_or(size),
+                mtime,
+                size,
                 meta.clone(),
             ),
         );
@@ -2983,7 +3196,7 @@ fn scan_file_for_parent_calls(path: &Path, out: &mut Vec<ParentCall>) {
     let Ok(data) = fs::read(path) else { return };
     let text = String::from_utf8_lossy(&data);
     for line in text.lines() {
-        if !line.contains("subagent") {
+        if !line.contains("subagent") || !line.contains("toolCall") || !line.contains("assistant") {
             continue;
         }
         let v: Value = match serde_json::from_str(line) {
@@ -3082,7 +3295,7 @@ fn match_parent_cached(
     }
     let result = match_parent(first_message, calls);
     let mut cache = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
-    if cache.len() > 8192 {
+    if cache.len() > 65536 {
         cache.clear();
     }
     cache.insert(key, result.clone());
@@ -3104,23 +3317,31 @@ fn match_parent(first_message: &str, calls: &[ParentCall]) -> Option<String> {
         if c.task.is_empty() {
             continue;
         }
+        let best_score = best.as_ref().map(|(s, _)| *s).unwrap_or(0.0);
+        if best_score >= 1.0 {
+            break;
+        }
         let a = &c.task;
         let b = &body;
-        let mut score = if a.contains(b) || b.contains(a) {
-            let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-            short.len() as f64 / long.len() as f64
-        } else {
-            0.0
-        };
+        let mut score = 0.0f64;
         // alpha id (e.g. blQqQL86) present in both -> strong signal
         if let Some(pid) = &c.alpha_id {
             if body_alpha.as_deref() == Some(pid.as_str()) {
-                score = score.max(1.0);
+                score = 1.0;
             }
         }
-        // long common prefix (re-submission with appended context)
-        let lcp = common_prefix_len(a, b);
-        score = score.max((lcp as f64 / 50.0).min(1.0));
+        if score < 1.0 {
+            let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+            let ratio = short.len() as f64 / long.len() as f64;
+            if ratio >= 0.55 && ratio > best_score && long.contains(short.as_str()) {
+                score = ratio;
+            }
+            // lcp / 50.0 >= 0.55 requires lcp >= 28 chars (>= 28 UTF-8 bytes).
+            if a.len() >= 28 && b.len() >= 28 && a.as_bytes()[..28] == b.as_bytes()[..28] {
+                let lcp = a.chars().zip(b.chars()).take(50).take_while(|(x, y)| x == y).count();
+                score = score.max((lcp as f64 / 50.0).min(1.0));
+            }
+        }
         if score >= 0.55 && best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
             best = Some((score, c.path.clone()));
         }
@@ -3143,6 +3364,7 @@ fn extract_alpha_id(s: &str) -> Option<String> {
     None
 }
 
+#[allow(dead_code)]
 fn common_prefix_len(a: &str, b: &str) -> usize {
     a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
 }
@@ -3288,9 +3510,13 @@ pub fn text_of_message(m: &Value, max: usize) -> Option<String> {
 }
 
 /// Preview from the tail of the file (last user/assistant text).
+#[allow(dead_code)]
 fn tail_preview(path: &Path, max_chars: usize) -> Option<String> {
     let md = fs::metadata(path).ok()?;
-    let size = md.len();
+    tail_preview_with_size(path, md.len(), max_chars)
+}
+
+fn tail_preview_with_size(path: &Path, size: u64, max_chars: usize) -> Option<String> {
     let tail = 16 * 1024u64;
     let (buf, _off) = if size > tail {
         use std::io::{Read, Seek, SeekFrom};

@@ -325,6 +325,75 @@ fn rmux_available() -> bool {
     rmux_bin().is_some()
 }
 
+#[cfg(target_os = "macos")]
+fn unquote_shell_single(s: &str) -> String {
+    if let Some(inner) = s.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
+        inner.replace("'\\''", "'")
+    } else {
+        s.to_string()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn focus_existing_rmux_tab(target: &str) -> Option<String> {
+    let rmux = rmux_bin()?;
+    let session_name = target.split(':').next().unwrap_or("");
+    if session_name.is_empty() {
+        return None;
+    }
+    let out = std::process::Command::new(&rmux)
+        .args(["list-clients", "-F", "#{client_tty} #{client_session}"])
+        .env("PATH", sessions::full_path())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut client_tty = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(tty), Some(sess)) = (parts.next(), parts.next()) {
+            if sess == session_name && !tty.is_empty() {
+                client_tty = Some(tty.to_string());
+                break;
+            }
+        }
+    }
+    let tty = client_tty?;
+    if target.contains(':') {
+        let _ = std::process::Command::new(&rmux)
+            .args(["select-window", "-t", target])
+            .env("PATH", sessions::full_path())
+            .status();
+    }
+    let esc_tty = apple_escape(&tty);
+    let script = format!(
+        r#"tell application "Terminal"
+  repeat with w in windows
+    repeat with t in tabs of w
+      if tty of t is "{esc_tty}" then
+        set selected of t to true
+        set index of w to 1
+        activate
+        return "FOCUSED"
+      end if
+    end repeat
+  end repeat
+  return "NOT_FOUND"
+end tell"#
+    );
+    let res = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .ok()?;
+    if res.status.success() && String::from_utf8_lossy(&res.stdout).trim() == "FOCUSED" {
+        Some("focused existing attached Terminal tab".to_string())
+    } else {
+        None
+    }
+}
+
 /// Run a Terminal (or iTerm) window executing `cmd` via AppleScript (new window).
 fn open_terminal_window(cmd: &str) -> Result<String, String> {
     #[cfg(not(target_os = "macos"))]
@@ -366,6 +435,69 @@ end tell"#
             run(&script)?;
             return Ok("opened in a new tab".to_string());
         }
+        // If this is a local rmux attach and a Terminal tab is already attached
+        // to that rmux session, focus that tab instead of opening another one.
+        if let Some(rest) = cmd.strip_prefix("rmux attach -t ") {
+            let target = unquote_shell_single(rest.trim());
+            if !target.is_empty() {
+                if let Some(msg) = focus_existing_rmux_tab(&target) {
+                    return Ok(msg);
+                }
+            }
+        }
+        // Reuse an existing idle Terminal tab (or open the first window if none
+        // exists) in a single AppleScript call without sleeps or new windows.
+        let reuse_script = format!(
+            r#"tell application "Terminal"
+  if (count of windows) = 0 then
+    do script "{esc}"
+    activate
+    return "OPENED_NEW_WINDOW"
+  end if
+  if busy of selected tab of front window is false then
+    do script "{esc}" in selected tab of front window
+    activate
+    return "REUSED_FRONT_TAB"
+  end if
+  repeat with t in tabs of front window
+    if busy of t is false then
+      set selected of t to true
+      do script "{esc}" in t
+      activate
+      return "REUSED_FRONT_WINDOW_TAB"
+    end if
+  end repeat
+  repeat with w in windows
+    repeat with t in tabs of w
+      if busy of t is false then
+        set selected of t to true
+        set index of w to 1
+        do script "{esc}" in t
+        activate
+        return "REUSED_IDLE_WINDOW_TAB"
+      end if
+    end repeat
+  end repeat
+  return "ALL_BUSY"
+end tell"#
+        );
+        if let Ok(o) = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(&reuse_script)
+            .output()
+        {
+            if o.status.success() {
+                match String::from_utf8_lossy(&o.stdout).trim() {
+                    "OPENED_NEW_WINDOW" => {
+                        return Ok("opened a new window (Terminal had no window to tab into)".to_string());
+                    }
+                    "REUSED_FRONT_TAB" | "REUSED_FRONT_WINDOW_TAB" | "REUSED_IDLE_WINDOW_TAB" => {
+                        return Ok("opened in an existing idle tab".to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
         // Terminal.app: Cmd+T opens a new tab (handled by the app itself, so it
         // is safe even when the front tab runs the pi TUI in raw mode); then the
         // command runs in that fresh idle tab. Needs Accessibility for the
@@ -395,19 +527,10 @@ end tell"#
                 .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
                 .unwrap_or(0)
         };
-        // if Terminal has no window at all, there is nothing to tab into
-        let has_window = count_of("count of windows") > 0;
-        if !has_window {
-            // no existing window -> open one (a tab is impossible)
-            run_term(&format!(r#"tell application "Terminal" to do script "{esc}""#))?;
-            return Ok("opened a new window (Terminal had no window to tab into)".to_string());
-        }
-        let _ = run_term(r#"tell application "Terminal" to activate"#);
-        std::thread::sleep(std::time::Duration::from_millis(600));
         // The stable tab-open-helper binary posts Cmd+T (Terminal creates a
-        // fresh idle tab which becomes the front tab). It is never rebuilt, so
-        // its Accessibility grant survives app rebuilds. Trust its success —
-        // re-verifying tab counts here raced and double-opened a window.
+        // fresh idle tab which becomes the front tab) and activates Terminal
+        // itself. Trust its success — re-verifying tab counts here raced and
+        // double-opened a window.
         // runtime: <exe>/../Resources/resources/tab-open-helper; dev: source dir
         let helper = std::env::current_exe()
             .ok()
@@ -422,9 +545,8 @@ end tell"#
                     .join("tab-open-helper")
             });
         let run_after_tab = || -> Result<String, String> {
-            // give Terminal a moment to finish creating the tab, then run the
-            // command in the (new, idle) front tab
-            std::thread::sleep(std::time::Duration::from_millis(900));
+            // tab-open-helper already waits 500ms after Cmd+T; allow a brief settle
+            std::thread::sleep(std::time::Duration::from_millis(150));
             run_term(&format!(r#"tell application "Terminal" to do script "{esc}" in front window"#))?;
             Ok("opened in a new tab".to_string())
         };
@@ -454,10 +576,12 @@ end tell"#
             }
         }
         // no helper bundled: fall back to in-process osascript keystroke
+        let _ = run_term(r#"tell application "Terminal" to activate"#);
+        std::thread::sleep(std::time::Duration::from_millis(400));
         let before = count_of("count of tabs of front window");
         for _ in 0..2 {
             let _ = run_term(r#"tell application "System Events" to keystroke "t" using command down"#);
-            std::thread::sleep(std::time::Duration::from_millis(600));
+            std::thread::sleep(std::time::Duration::from_millis(500));
             if count_of("count of tabs of front window") > before {
                 return run_after_tab();
             }
@@ -896,11 +1020,10 @@ fn attach_session_sync(session_path: &str) -> Result<String, String> {
     } else {
         sessions::session_id(session_path).unwrap_or_default()
     };
-    let is_sub = !is_agy && sessions::is_subagent_uuid(&id);
     let sess = if let Some(s) = historical_rmux_session(session_path) {
         // already alive in an rmux pane (incl. pim short-name sessions)
         s
-    } else if is_sub {
+    } else if !is_agy && (session_path.contains("subagent-task-") || sessions::is_subagent_uuid(&id)) {
         // subagents live in pi-agents; attach directly (may not exist)
         "pi-agents".to_string()
     } else if is_agy {

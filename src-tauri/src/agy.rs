@@ -9,6 +9,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 pub fn agy_dir() -> PathBuf {
     if let Ok(d) = std::env::var("AGY_CLI_HOME") {
@@ -182,10 +184,32 @@ where
     })
 }
 
+type FileStamp = (SystemTime, u64);
+type DbStamp = (Option<FileStamp>, Option<FileStamp>);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let md = std::fs::metadata(path).ok()?;
+    Some((md.modified().ok()?, md.len()))
+}
+
+fn db_stamp(db: &Path) -> DbStamp {
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    (file_stamp(db), file_stamp(&wal))
+}
+
 pub fn query_all_summaries() -> Vec<AgySummary> {
     let db = db_path();
     if !db.is_file() {
         return Vec::new();
+    }
+    type SummaryCache = Option<(PathBuf, DbStamp, Vec<AgySummary>)>;
+    static SUMMARY_CACHE: OnceLock<Mutex<SummaryCache>> = OnceLock::new();
+    let stamp = db_stamp(&db);
+    let mut cache = SUMMARY_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    if let Some((cached_path, cached_stamp, cached_rows)) = cache.as_ref() {
+        if *cached_path == db && *cached_stamp == stamp {
+            return cached_rows.clone();
+        }
     }
     let out = Command::new("sqlite3")
         .arg("-json")
@@ -194,7 +218,11 @@ pub fn query_all_summaries() -> Vec<AgySummary> {
         .output();
     match out {
         Ok(output) if output.status.success() => {
-            serde_json::from_slice::<Vec<AgySummary>>(&output.stdout).unwrap_or_default()
+            let rows = serde_json::from_slice::<Vec<AgySummary>>(&output.stdout).unwrap_or_default();
+            if db_stamp(&db) == stamp {
+                *cache = Some((db, stamp, rows.clone()));
+            }
+            rows
         }
         _ => Vec::new(),
     }
