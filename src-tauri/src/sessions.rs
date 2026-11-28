@@ -500,7 +500,7 @@ pub fn list_projects() -> Vec<Project> {
                         updated = md.mtime;
                     }
                     let (header_id, header_cwd) = if is_mirror {
-                        let info = cached_mirror_info(&fpath, &md);
+                        let info = cached_mirror_info(&fpath, &md, false);
                         (info.id, info.cwd)
                     } else {
                         let info = cached_header_info(&fpath, &md);
@@ -838,63 +838,73 @@ fn cached_header_info(path: &Path, md: &Fmeta) -> HeaderInfo {
     info
 }
 
-fn cached_mirror_info(path: &Path, md: &Fmeta) -> MirrorInfo {
-    type MirrorCache = HashMap<PathBuf, ((i64, u64), MirrorInfo)>;
+fn cached_mirror_info(path: &Path, md: &Fmeta, include_prompt: bool) -> MirrorInfo {
+    type MirrorCache = HashMap<PathBuf, ((i64, u64), bool, MirrorInfo)>;
     static MIRROR_CACHE: OnceLock<Mutex<MirrorCache>> = OnceLock::new();
     let Some(key) = abs_cache_key(path) else {
         return MirrorInfo::default();
     };
+    let stamp = (md.mtime, md.size);
     {
         let cache = MIRROR_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
-        if let Some((stamp, info)) = cache.get(&key) {
-            if *stamp == (md.mtime, md.size) {
+        if let Some((old_stamp, has_prompt_scan, info)) = cache.get(&key) {
+            if *old_stamp == stamp && (!include_prompt || *has_prompt_scan) {
                 return info.clone();
             }
         }
     }
-    let mut info = MirrorInfo::default();
-    if let Ok(file) = fs::File::open(path) {
-        use std::io::{BufRead, BufReader, Read};
-        let mut reader = BufReader::with_capacity(4 * 1024, file.take(16384));
-        let mut row = Vec::new();
-        for _ in 0..=20 {
-            row.clear();
-            let Ok(n) = reader.read_until(b'\n', &mut row) else {
-                break;
-            };
-            if n == 0 {
-                break;
-            }
-            let text = String::from_utf8_lossy(&row);
-            let line = text.lines().next().unwrap_or("");
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
-                "session" if info.id.is_none() => {
-                    info.id = v.get("id").and_then(|x| x.as_str()).map(str::to_string);
-                    info.cwd = v.get("cwd").and_then(|x| x.as_str()).map(str::to_string);
-                }
-                "message" if info.first_msg.is_none() => {
-                    if let Some(m) = v.get("message") {
-                        if m.get("role").and_then(|x| x.as_str()) == Some("user") {
-                            info.first_msg = text_of_message(m, 400);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            if info.id.is_some() && info.first_msg.is_some() {
-                break;
-            }
-        }
-    }
+    let Ok(file) = fs::File::open(path) else { return MirrorInfo::default(); };
+    let info = read_mirror_info(file, include_prompt);
     if info.id.is_some() {
         let mut cache = MIRROR_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
-        if cache.len() >= 32_768 {
-            cache.clear();
+        // A concurrent header-only read must not discard a full scan.
+        if include_prompt || !cache.get(&key).is_some_and(|(old_stamp, full, _)| *old_stamp == stamp && *full) {
+            if cache.len() >= 32_768 && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.insert(key, (stamp, include_prompt, info.clone()));
         }
-        cache.insert(key, ((md.mtime, md.size), info.clone()));
+    }
+    info
+}
+
+fn read_mirror_info(reader: impl std::io::Read, include_prompt: bool) -> MirrorInfo {
+    use std::io::{BufRead, BufReader};
+    // Header-only inventory stops before the transcript after a normal first-row header.
+    let capacity = if include_prompt { 4 * 1024 } else { 1024 };
+    let mut reader = BufReader::with_capacity(capacity, reader.take(16 * 1024));
+    let mut info = MirrorInfo::default();
+    let mut row = Vec::new();
+    for _ in 0..=20 {
+        row.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut row) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&row);
+        let line = text.lines().next().unwrap_or("");
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+            "session" if info.id.is_none() => {
+                info.id = v.get("id").and_then(|x| x.as_str()).map(str::to_string);
+                info.cwd = v.get("cwd").and_then(|x| x.as_str()).map(str::to_string);
+            }
+            "message" if include_prompt && info.first_msg.is_none() => {
+                if let Some(m) = v.get("message") {
+                    if m.get("role").and_then(|x| x.as_str()) == Some("user") {
+                        info.first_msg = text_of_message(m, 400);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if info.id.is_some() && (!include_prompt || info.first_msg.is_some()) {
+            break;
+        }
     }
     info
 }
@@ -940,7 +950,7 @@ fn newest_mtime_secs(dir: &Path) -> u64 {
 type SubIdx = (
     HashSet<String>,
     HashMap<String, Vec<String>>,
-    HashMap<String, Vec<String>>,
+    HashMap<String, Vec<PathBuf>>, // child UUID -> candidate mirrors for legacy matching
     HashMap<String, Option<String>>, // child UUID -> explicit parent UUID; None = conflicting claims
 );
 static SUB_IDX: OnceLock<Mutex<Option<(InventorySource, u64, SubIdx)>>> = OnceLock::new();
@@ -962,21 +972,18 @@ fn subagent_index_with_fingerprint(mut source: InventorySource, fp: (u64, u64)) 
             return idx.clone();
         }
     }
-    let idx = build_subagent_index();
+    let idx = build_subagent_index(&source);
     *cache = Some((source, key, idx.clone()));
     idx
 }
 
-fn build_subagent_index() -> SubIdx {
+fn build_subagent_index(source: &InventorySource) -> SubIdx {
     // uuid -> taskIds (一个会话 reload 后可能有多个任务:旧已死 + 新在跑)
     let mut by_uuid: HashMap<String, Vec<String>> = HashMap::new();
-    // uuid -> first user messages (from mirror files; matches the parent's
-    // original subagent call text better than the resumed real session).
-    // A uuid can have MULTIPLE mirrors (reload spawns a new task with a new
-    // mirror; follow-up user messages land in later mirrors too). Keep ALL
-    // first messages — matching tries each, since the earliest (original
-    // Task) is the one that matches the parent's subagent call.
-    let mut match_text_by_uuid: HashMap<String, Vec<String>> = HashMap::new();
+    // Keep all eligible mirrors in scan order (including prior reloads and
+    // mirrors outside the selected project). Only selected legacy workers
+    // need to read their prompt text to match an original subagent call.
+    let mut mirrors_by_uuid: HashMap<String, Vec<PathBuf>> = HashMap::new();
     // Explicit linkage written by the durable extension. Keep the marker from
     // the newest reload log when a child session has had several task IDs.
     let mut parent_claims: HashMap<String, (i64, Option<String>)> = HashMap::new();
@@ -1004,7 +1011,7 @@ fn build_subagent_index() -> SubIdx {
 
     // Single pass over agent-logs
     let mut log_entries: Vec<(Option<String>, String, Option<String>, i64)> = Vec::new();
-    let logs_dir = pi_agent_dir().join("agent-logs");
+    let logs_dir = source.root.join("agent-logs");
     if let Ok(fd) = fs::read_dir(&logs_dir) {
         for f in fd.flatten() {
             let name = f.file_name().to_string_lossy().to_string();
@@ -1028,8 +1035,8 @@ fn build_subagent_index() -> SubIdx {
     }
 
     // Single pass over sessions_dir (normal files + mirrors)
-    let mut mirror_entries: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-    if let Ok(rd) = fs::read_dir(sessions_dir()) {
+    let mut mirror_entries: Vec<(String, Option<String>, PathBuf)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&source.sessions) {
         for e in rd.flatten() {
             let path = e.path();
             if !path.is_dir() {
@@ -1051,13 +1058,13 @@ fn build_subagent_index() -> SubIdx {
                             session_created.entry(id).or_insert(md.created);
                         }
                     } else {
-                        let info = cached_mirror_info(&fpath, &md);
+                        let info = cached_mirror_info(&fpath, &md, false);
                         if let Some(id) = info.id {
                             claim(&id, md.created);
                             mirror_entries.push((
                                 id,
                                 task_id_from_filename(&name),
-                                info.first_msg,
+                                fpath,
                             ));
                         }
                     }
@@ -1090,7 +1097,7 @@ fn build_subagent_index() -> SubIdx {
         }
     }
 
-    for (id, task_id, first_msg) in mirror_entries {
+    for (id, task_id, path) in mirror_entries {
         if corrupted_log(&id) {
             continue; // corrupted mirror: header id is a main session
         }
@@ -1099,12 +1106,7 @@ fn build_subagent_index() -> SubIdx {
         } else {
             by_uuid.entry(id.clone()).or_default();
         }
-        if let Some(fm) = first_msg {
-            let list = match_text_by_uuid.entry(id).or_default();
-            if !list.contains(&fm) {
-                list.push(fm);
-            }
-        }
+        mirrors_by_uuid.entry(id).or_default().push(path);
     }
 
     let uuids: HashSet<String> = by_uuid.keys().cloned().collect();
@@ -1112,7 +1114,7 @@ fn build_subagent_index() -> SubIdx {
         .into_iter()
         .map(|(child, (_, parent))| (child, parent))
         .collect();
-    (uuids, by_uuid, match_text_by_uuid, parent_by_uuid)
+    (uuids, by_uuid, mirrors_by_uuid, parent_by_uuid)
 }
 
 /// Task lifecycle, process-alive aware:
@@ -1411,11 +1413,15 @@ struct ListEvidence {
 }
 impl ListEvidence {
     fn read(source: InventorySource, fp: (u64, u64)) -> Self {
+        #[cfg(test)] let mut timing = perf_tests::PhaseTimer::new();
         let index = subagent_index_with_fingerprint(source, fp);
+        #[cfg(test)] timing.mark("evidence-index");
         let registry = runtime_registry();
         let registered_paths = registry.values().map(|e| e.session_path.clone()).collect();
         let alive = alive_task_ids_with_registry(&index.1, &registry);
+        #[cfg(test)] timing.mark("evidence-registry-and-ps");
         let rmux = rmux_runtime_map_with_evidence(Some(&registry), Some(&alive));
+        #[cfg(test)] timing.mark("evidence-rmux");
         Self { index, registry, registered_paths, alive, rmux }
     }
 }
@@ -1451,7 +1457,7 @@ pub fn list_running() -> Vec<RunningSession> {
                     };
                     let is_mirror = fname.contains("subagent-task-");
                     let id = if is_mirror {
-                        cached_mirror_info(&path, &md).id
+                        cached_mirror_info(&path, &md, false).id
                     } else {
                         cached_header_info(&path, &md).id
                     }
@@ -2635,11 +2641,13 @@ pub fn list_sessions(project_key: &str) -> Vec<SessionMeta> {
     let running = running_set().lock().map(|s| s.clone()).unwrap_or_default();
     if let Some(result) = cache.get(&source, project_key, fp, &running) { return result; }
     #[cfg(test)] switching_tests::record("session_miss");
+    #[cfg(test)] let mut timing = perf_tests::PhaseTimer::new();
     let mut out = Vec::new();
     let evidence = ListEvidence::read(source.clone(), agent_state_fingerprint());
+    #[cfg(test)] timing.mark("evidence");
     let alive = &evidence.alive;
     let rmux_map = &evidence.rmux;
-    let (sub_uuids, task_by_uuid, match_text_by_uuid, parent_by_uuid) = &evidence.index;
+    let (sub_uuids, task_by_uuid, mirrors_by_uuid, parent_by_uuid) = &evidence.index;
 
     let mut real_ids: HashSet<String> = HashSet::new();
     if let Some((_, files)) = &dir_data {
@@ -2683,7 +2691,7 @@ pub fn list_sessions(project_key: &str) -> Vec<SessionMeta> {
             }
         }
         for (fname, path, md) in mirrors {
-            let info = cached_mirror_info(path, md);
+            let info = cached_mirror_info(path, md, false);
             if let Some(id) = info.id {
                 if real_ids.contains(&id) {
                     let spath = path.to_string_lossy().into_owned();
@@ -2766,6 +2774,7 @@ pub fn list_sessions(project_key: &str) -> Vec<SessionMeta> {
     }
 
     let (mut out, ambiguous_ids) = canonical_sessions(out);
+    #[cfg(test)] timing.mark("pi-rows");
 
     // Parent linkage: prefer the durable extension's explicit
     // pi_subagent_parent marker. Text matching remains only for legacy logs
@@ -2774,6 +2783,12 @@ pub fn list_sessions(project_key: &str) -> Vec<SessionMeta> {
     let parent_calls = legacy_parent_calls(&out, &parent_by_uuid, || {
         collect_parent_calls(project_key)
     });
+    #[cfg(test)] timing.mark("legacy-parent-scan");
+    let match_text_by_uuid = if parent_calls.is_empty() {
+        HashMap::new()
+    } else {
+        legacy_mirror_prompts(&out, parent_by_uuid, mirrors_by_uuid)
+    };
     link_session_parents(
         project_key,
         &mut out,
@@ -2810,6 +2825,35 @@ fn legacy_parent_calls(
     } else {
         Vec::new()
     }
+}
+
+fn legacy_mirror_prompts(
+    sessions: &[SessionMeta],
+    parents: &HashMap<String, Option<String>>,
+    mirrors: &HashMap<String, Vec<PathBuf>>,
+) -> HashMap<String, Vec<String>> {
+    let mut prompts = HashMap::<String, Vec<String>>::new();
+    for m in sessions {
+        if !m.is_subagent || parents.contains_key(&m.id) {
+            continue;
+        }
+        let Some(paths) = mirrors.get(&m.id) else { continue; };
+        for path in paths {
+            let Some(md) = fmetadata(path) else { continue; };
+            let info = cached_mirror_info(path, &md, true);
+            // The file may have been replaced since the global index was read.
+            if info.id.as_deref() != Some(m.id.as_str()) {
+                continue;
+            }
+            if let Some(text) = info.first_msg {
+                let entry = prompts.entry(m.id.clone()).or_default();
+                if !entry.contains(&text) {
+                    entry.push(text);
+                }
+            }
+        }
+    }
+    prompts
 }
 
 fn link_session_parents(
@@ -4213,6 +4257,52 @@ mod nested_lineage_tests {
     }
 
     #[test]
+    fn legacy_mirror_prompts_keep_cross_project_reloads_and_explicit_precedence() {
+        let root = std::env::temp_dir().join(format!("viewer-mirrors-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let source = InventorySource { root: root.clone(), sessions: root.join("sessions"),
+            remote: false, ps: None, rmux: None };
+        let other = source.sessions.join("--other--");
+        fs::create_dir_all(&other).unwrap();
+        let write_mirror = |file: &str, id: &str, prompt: &str| {
+            let path = other.join(file);
+            let header = serde_json::json!({"type":"session", "id":id, "cwd":"/other"});
+            let prompt = serde_json::json!({"type":"message", "message":{"role":"user", "content":prompt}});
+            fs::write(&path, format!("{header}\n{prompt}\n")).unwrap();
+            path
+        };
+        let original = write_mirror("01_subagent-task-original.jsonl", "legacy", TASK);
+        let repeat = write_mirror("02_subagent-task-repeat.jsonl", "legacy", TASK);
+        let reload = write_mirror("03_subagent-task-reload.jsonl", "legacy", "independent reload text");
+        write_mirror("04_subagent-task-explicit.jsonl", "explicit", TASK);
+        write_mirror("05_subagent-task-unselected.jsonl", "unselected", TASK);
+        let (_, tasks, mut mirrors, _) = build_subagent_index(&source);
+        assert_eq!(tasks["legacy"].len(), 3);
+        assert_eq!(mirrors["legacy"].len(), 3);
+        // Fix fixture order independent of filesystem enumeration. A replaced
+        // mirror path may no longer belong to the UUID from the index.
+        let replaced = write_mirror("06_subagent-task-replaced.jsonl", "replacement", "wrong task");
+        mirrors.insert("legacy".into(), vec![reload, replaced, original, repeat]);
+        let edges = HashMap::from([("explicit".into(), None)]);
+        let mut legacy = session("legacy", "/fixture/legacy.jsonl", true);
+        legacy.first_message = Some("different real-session prompt".into());
+        let mut rows = vec![session("main", "/fixture/main.jsonl", false), legacy,
+            session("explicit", "/fixture/explicit.jsonl", true)];
+        let texts = legacy_mirror_prompts(&rows, &edges, &mirrors);
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts["legacy"], ["independent reload text", TASK]);
+        let calls = [ParentCall { path: "/fixture/main.jsonl".into(), task: TASK.into(), alpha_id: None }];
+        link_session_parents("deferred-mirror-fixture", &mut rows, &edges, &HashSet::new(), &texts, &calls);
+        assert_eq!(get(&rows, "legacy").parent_session_path.as_deref(), Some("/fixture/main.jsonl"));
+        assert!(get(&rows, "explicit").parent_session_path.is_none());
+    }
+
+    #[test]
     fn legacy_matching_and_ordinary_main_behavior_are_unchanged() {
         let raw = vec![
             session("main", "/fixture/main.jsonl", false),
@@ -4538,6 +4628,36 @@ mod remote_tests {
 #[cfg(test)]
 mod perf_tests {
     use super::*;
+
+    pub(super) struct PhaseTimer(Option<std::time::Instant>);
+
+    impl PhaseTimer {
+        pub(super) fn new() -> Self {
+            Self(std::env::var_os("PI_VIEWER_DIAGNOSTIC_PROJECT").map(|_| std::time::Instant::now()))
+        }
+
+        pub(super) fn mark(&mut self, phase: &str) {
+            if let Some(start) = self.0.as_mut() {
+                let now = std::time::Instant::now();
+                println!("targeted list phase={phase} ms={}", (now - *start).as_millis());
+                *start = now;
+            }
+        }
+    }
+
+    // Opt-in, count/timing only, and one selected project. Point AGY_CLI_HOME
+    // at a nonexistent directory for a Pi-only probe (no live SQLite access).
+    #[test]
+    #[ignore]
+    fn time_targeted_session_list() {
+        let Ok(key) = std::env::var("PI_VIEWER_DIAGNOSTIC_PROJECT") else { return; };
+        assert!(key.starts_with("--") && !key.contains(['/', '\\']));
+        for pass in 0..3 {
+            let start = std::time::Instant::now();
+            let rows = list_sessions(&key);
+            println!("targeted list pass={pass} rows={} ms={}", rows.len(), start.elapsed().as_millis());
+        }
+    }
 
     #[test]
     #[ignore]

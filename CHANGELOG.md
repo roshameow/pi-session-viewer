@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- When returning to a recently visited project, show its sidebar rows immediately while revalidating in the background. Keep snapshots bounded and scoped to the current source; never authorize sidebar actions from a cached-only row.
+- Speed up Pi main-session inventory by reading mirror headers first and parsing legacy worker prompts only when selected rows need them for lineage. Preserve explicit parent precedence and legacy cross-project matches.
+- List configured SSH destinations under Transfer to Remote. Support empty initialized remote caches, WSL user-installed Pi/RMUX paths, and checked staging of history without overwriting existing files. See [remote sources](docs/remote-sources.md).
+- Preview local SVG links in the configured browser instead of forcing them into a text editor. On macOS, use native image/audio/movie types for media not in the portable format table. Preserve Markdown associations, forced-text source rules, canonical target checks, and executable/package rejection.
+
 ## 0.1.17 — 2026-11-16
 
 - Fix an inventory panic when rmux window/session names contain Chinese, emoji or other multibyte text. Use checked UTF-8 slices for UUID suffix/prefix extraction and reject malformed timestamp shapes without indexing missing components.

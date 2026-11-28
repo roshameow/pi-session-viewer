@@ -113,6 +113,21 @@ try {
   }
   const calls = (f, name) => f.calls.filter(c => c.name === name);
 
+  {
+    const f = await fixture({ transferSessionToRemote: async () => "test-rmux" });
+    const transfer = props('Sidebar').onTransferToRemote;
+    const target = props('Sidebar').sessions[0].path;
+    await transfer(target, 'unconfigured');
+    const answers = ['~/Code/project', null];
+    globalThis.prompt = () => answers.shift();
+    await transfer(target, 'B');
+    assert.equal(calls(f, 'transferSessionToRemote').length, 0, 'invalid host or cancelled prompt must not transfer');
+    answers.push('~/Code/project', '');
+    await transfer(target, 'B');
+    assert.deepEqual(calls(f, 'transferSessionToRemote')[0].args, [target, 'B', '~/Code/project', '']);
+    console.log('PASS transfer uses the chosen host, no transcript read or implicit submission on cancel');
+  }
+
   // Real App: cached source and sessions render before even starting full sync.
   const blockedSync = deferred();
   let f = await fixture({ refreshRemote: () => blockedSync.promise });
@@ -269,6 +284,38 @@ try {
   listA.resolve([session('/old-A')]); await pump();
   assert.equal(props('Sidebar').sessions[0].path, '/new-A');
   console.log('PASS real App A-B-A project list epochs');
+
+  // Returning to a visited project should display its own recent rows before
+  // either the fresh list IPC or any conversation-body request is allowed to resolve.
+  const freshList = deferred(); const blockedBody = deferred(); let warmLists = 0;
+  f = await fixture({
+    listSessions: async key => {
+      if (key === 'warm' && ++warmLists > 1) return freshList.promise;
+      return [session(`/${key}/old`)];
+    },
+    sessionDetailPage: async path => path.startsWith('/warm/') ? blockedBody.promise : detail(path),
+  });
+  props('Sidebar').onSelectProject(project('warm')); await pump();
+  props('Sidebar').onSelectSession(props('Sidebar').sessions[0]); await pump();
+  props('Sidebar').onSelectProject(project('other')); await pump();
+  props('Sidebar').onSelectProject(project('warm')); render();
+  assert.equal(props('Sidebar').sessions[0].path, '/warm/old');
+  assert.equal(props('Sidebar').loadingSessions, true);
+  await pump();
+  assert.equal(warmLists, 2);
+  props('Sidebar').onOpenTerminal('/warm/old');
+  await props('Sidebar').onDeleteSession('/warm/old');
+  assert.equal(calls(f, 'openInTerminal').length, 0);
+  assert.equal(calls(f, 'deleteSession').length, 0);
+  freshList.resolve([session('/warm/new')]); await pump();
+  assert.equal(props('Sidebar').sessions[0].path, '/warm/new');
+  assert.equal(props('Sidebar').loadingSessions, false);
+  await props('Sidebar').onSwitchSource('B'); await pump();
+  props('Sidebar').onSelectProject(project('warm')); render();
+  assert.deepEqual(props('Sidebar').sessions, [], 'do not display the Local snapshot in B');
+  blockedBody.resolve(detail('/warm/old')); await pump();
+  assert.notEqual(props('Thread')?.detail?.path, '/warm/old', 'stale detail cannot participate in list rendering');
+  console.log('PASS Sidebar revisits show own cached rows without waiting for list/body, and source epochs invalidate snapshots');
 
   // Detail A -> B -> A and duplicate detail request coalescing.
   const detailA = deferred(); let aDetails = 0;

@@ -16,6 +16,16 @@ GitHub: https://github.com/roshameow/pi-session-viewer
 - ⚙️ **Config 面板**:MCP 服务器 / Agents(全局 + 项目级 `.pi/agents`)/ Skills(全局 + 项目级)
 - 📤 导出 HTML、右键删除会话、搜索、可拖拽侧边栏、toast
 
+本机、Mac 和 Windows/WSL 的远程浏览及转移入口见[多台远程主机](remote-sources.md)。
+
+## Main sessions 侧栏列表
+
+侧栏和正文走不同入口：`list_sessions` 返回列表元数据，点击会话后才由 `session_detail_page` 分页读取正文。后端全局子代理索引先读镜像头，只有所选项目中仍需旧式文本关联的 worker 才读候选提示词。首次加载仍可能受全局索引及进程状态采集影响。
+
+同一来源内回到近期项目时，App 先显示内存中的上次完整列表，再后台重新查询。缓存最多 4 个项目，每个最多 2,500 条；超出上限的列表不会被截断后缓存。切换来源会清除快照，异步响应按来源／项目世代校验；缓存行不授权侧栏的关闭、删除或转移操作。原有分批展示和搜索范围不变。
+
+`node scripts/test-sidebar-paging.mjs` 验证刷新时侧栏仍渲染列表，`npm run test:detail` 包含列表和正文请求都未完成时回访项目的回归。后端冷加载计时只测 `list_sessions`，不代表原生窗口绘制耗时。
+
 ## AGY 历史记录与跳号
 
 AGY transcript 是按文件顺序记录的事件流，`step_index` 是标识，不保证连续；不能用 `step_index - 1` 构造上一条记录。`src-tauri/src/agy_history.rs` 为 bounded index 和 legacy reader 共用实际前驱关联，正文/预览加载沿用 index 中的 parent，避免跳号导致旧消息在当前链上不可达。Pi 的显式 parent-id 分支逻辑不变。

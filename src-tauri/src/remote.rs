@@ -104,7 +104,7 @@ fn validate_host(host: &str) -> Result<(), String> {
     Ok(())
 }
 fn ssh_master_args() -> Vec<String> {
-    ["-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "ControlMaster=auto",
+    ["-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ControlMaster=auto",
      "-o", "ControlPersist=600", "-o", "ControlPath=/tmp/pi-remote-%r@%h:%p"]
         .into_iter().map(str::to_string).collect()
 }
@@ -157,7 +157,7 @@ fn run_command_bounded(name: &str, args: &[String], timeout: std::time::Duration
 pub fn ssh_run(host: &str, cmd: &str) -> Result<String, String> {
     validate_host(host)?;
     let mut args = ssh_master_args();
-    args.push(host.into()); args.push(cmd.into());
+    args.push(host.into()); args.push(remote_command(cmd));
     run_command("ssh", &args)
 }
 
@@ -171,6 +171,9 @@ fn usable_cache(root: &Path) -> bool {
     let sessions = root.join("sessions");
     if !std::fs::symlink_metadata(&sessions).is_ok_and(|m| m.file_type().is_dir()) { return false; }
     let Ok(projects) = std::fs::read_dir(sessions) else { return false };
+    // An initialized remote may have no history yet (fresh Pi install).
+    // Only a completed sync proves emptiness; partial initial files do not.
+    if last_success(root).is_some() { return true; }
     for project in projects.flatten() {
         let name = project.file_name();
         if !name.to_string_lossy().starts_with("--")
@@ -246,7 +249,26 @@ fn rsync_args(host: &str, dst: &Path) -> Vec<String> {
     args.push(format!("{host}:.pi/agent/")); args.push(dst.to_string_lossy().into_owned());
     args
 }
-const SNAPSHOT_COMMAND: &str = "echo '---TIME---'; date +%s; echo '---PS---'; ps -eo pid=,tty=,etime=,command= | grep -E '[p]i([ -]|$)' || true; echo '---RMUX---'; rmux list-panes -a -F '#{session_name}:#{window_name}.#{pane_index} #{pane_pid} #{pane_dead} #{@pi_session}' 2>/dev/null";
+// SSH/detached shells need not load interactive profiles (common on WSL).
+// Prefer the installed host runtime, never assume the MacBook PATH remotely.
+pub(crate) const REMOTE_PATH: &str = r#"export PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; "#;
+
+fn remote_command(command: &str) -> String {
+    format!("{REMOTE_PATH}{command}")
+}
+
+const SNAPSHOT_COMMAND: &str = r#"echo '---TIME---'; date +%s; echo '---PS---';
+ps -eo pid=,tty=,etime=,command= | grep -E '[p]i([ -]|$)' || true
+echo '---RMUX---'
+if panes=$(LC_ALL=C rmux list-panes -a -F '#{session_name}:#{window_name}.#{pane_index} #{pane_pid} #{pane_dead} #{@pi_session}' 2>&1); then
+    [ -z "$panes" ] || printf '%s
+' "$panes"
+else
+    case "$panes" in
+        'no server running on '*|'no sessions') ;;
+        *) exit 1 ;;
+    esac
+fi"#;
 
 fn split_snapshot(snap: &str) -> Result<(&str, &str), String> {
     let (ps, rmux) = snap.split_once("---RMUX---\n").ok_or("Invalid runtime snapshot")?;
@@ -300,7 +322,7 @@ fn perform_sync(
     phase(entry, "syncing-history");
     run("rsync", &rsync_args(host, root)).map_err(|_| "History sync failed; cache may be partially updated".to_string())?;
     phase(entry, "capturing-snapshots");
-    let mut args = ssh_master_args(); args.push(host.into()); args.push(SNAPSHOT_COMMAND.into());
+    let mut args = ssh_master_args(); args.push(host.into()); args.push(remote_command(SNAPSHOT_COMMAND));
     let snap = run("ssh", &args).map_err(|_| "Runtime capture failed; prior snapshots retained".to_string())?;
     let (ps, rmux) = split_snapshot(&snap)?;
     write_atomic(root, "ps_snapshot.txt", ps.as_bytes())?;
@@ -359,11 +381,11 @@ pub fn sync_remote(host: &str) -> Result<(), String> {
 ///   ssh -t <host> 'cd <cwd> && rmux attach -t <session>'
 pub fn remote_attach_cmd(host: &str, cwd: &str, target: &str) -> String {
     let inner = format!(
-        "cd {} && rmux attach -t {}",
+        "{REMOTE_PATH}cd {} && rmux attach -t {}",
         shell_quote(cwd),
         shell_quote(target)
     );
-    format!("ssh -t {} {}", shell_quote(host), shell_quote(&inner))
+    format!("ssh -t -o BatchMode=yes -o StrictHostKeyChecking=yes {} {}", shell_quote(host), shell_quote(&inner))
 }
 
 fn shell_quote(s: &str) -> String {
@@ -378,173 +400,200 @@ fn shell_quote(s: &str) -> String {
 // Session transfer (local -> remote)
 // ---------------------------------------------------------------------------
 
-/// Read the first line of a session jsonl as JSON (header carries id + cwd).
-fn read_header(p: &std::path::Path) -> Result<serde_json::Value, String> {
-    use std::io::BufRead;
-    let f = std::fs::File::open(p).map_err(|e| format!("open {}: {e}", p.display()))?;
-    let first = std::io::BufReader::new(f)
-        .lines()
-        .next()
-        .ok_or("empty session file")?
-        .map_err(|e| e.to_string())?;
-    serde_json::from_str(&first).map_err(|e| format!("parse header {}: {e}", p.display()))
+pub(crate) fn validate_transfer_host(host: &str) -> Result<(), String> {
+    validate_host(host)?;
+    if !list_remote_hosts().iter().any(|configured| configured == host) {
+        return Err("Choose a configured remote destination".into());
+    }
+    Ok(())
 }
 
-/// Transfer a local session (plus its subagent sessions) to a remote host so a
-/// long-running task can keep running there. Steps:
-/// 1. collect the main session file + subagent files whose header id matches
-/// 2. rewrite the local project root -> remote cwd inside each jsonl
-/// 3. upload into <host>:~/.pi/agent/sessions/<remote-slug>/
-/// 4. start `pi --session <file> [prompt]` in a detached rmux session
-/// Returns the rmux session name.
-pub fn transfer_session_to_remote(
-    host: &str,
-    session_path: &str,
-    remote_cwd: &str,
-    prompt: &str,
-) -> Result<String, String> {
-    if remote_cwd.trim().is_empty() {
-        return Err("remote cwd is required".into());
+pub(crate) fn local_transfer_path(path: &str) -> Result<PathBuf, String> {
+    use crate::sessions;
+    if crate::remote::current_host().is_some() {
+        return Err("Transfer is only available from the Local source".into());
     }
-    let p = PathBuf::from(session_path);
-    if !p.exists() {
-        return Err(format!("session file not found: {session_path}"));
+    let root = sessions::sessions_dir();
+    let input = Path::new(path);
+    if !input.is_absolute() || !input.starts_with(&root) || input.extension().is_none_or(|e| e != "jsonl") {
+        return Err("Expected a local Pi session".into());
     }
-    let dir = p.parent().ok_or("no parent dir")?;
+    let canonical = input.canonicalize().map_err(|_| "Local session is unavailable")?;
+    let canonical_root = root.canonicalize().map_err(|_| "Local session directory is unavailable")?;
+    if !canonical.starts_with(canonical_root) || !canonical.is_file()
+        || canonical.file_name().is_some_and(|file| file.to_string_lossy().contains("subagent-task-"))
+    {
+        return Err("Choose a local Pi main session".into());
+    }
+    sessions::session_header(canonical.to_str().ok_or("Invalid session path")?)?;
+    Ok(canonical)
+}
 
-    let header = read_header(&p)?;
-    let id = header
-        .get("id")
-        .and_then(|v| v.as_str())
-        .ok_or("session header missing id")?
-        .to_string();
-    let local_root = header
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+fn remote_dir_expr(path: &str) -> Result<String, String> {
+    if path.trim() != path || path.chars().any(char::is_control) {
+        return Err("Invalid remote working directory".into());
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        Ok(format!(r#""$HOME"/{}"#, shell_quote(rest)))
+    } else if path.starts_with('/') {
+        Ok(shell_quote(path))
+    } else {
+        Err("Use an existing absolute remote directory or ~/…".into())
+    }
+}
 
-    // subagent sessions of THIS parent live in the same dir; their header id
-    // equals the parent's uuid (pi-subagent-durable linkage).
-    let mut files: Vec<PathBuf> = vec![p.clone()];
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".jsonl") || !name.contains("subagent-task-") {
+/// Unique, private local staging. Upload literal filenames; never use sh/globs
+/// or create a temporary directory named from an untrusted transcript ID.
+struct TransferStage(PathBuf);
+impl TransferStage {
+    fn create(token: &str) -> Result<Self, String> {
+        let dir = std::env::temp_dir().join(format!("piv-transfer-{token}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).map_err(|e| format!("Cannot stage transfer: {e}"))?;
+        Ok(Self(dir))
+    }
+}
+impl Drop for TransferStage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn stage_transcript(source: &Path, dest: &Path, cwd: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut reader = std::io::BufReader::new(std::fs::File::open(source).map_err(|_| "Cannot read local session")?);
+    let mut head = String::new();
+    (&mut reader).take(16 * 1024).read_line(&mut head).map_err(|_| "Cannot read session header")?;
+    if !head.ends_with('\n') { return Err("Incomplete or oversized Pi session header".into()); }
+    let mut header: serde_json::Value = serde_json::from_str(&head).map_err(|_| "Invalid Pi session header")?;
+    if header.get("type").and_then(|v| v.as_str()) != Some("session")
+        || header.get("id").and_then(|v| v.as_str()).is_none() {
+        return Err("Invalid Pi session header".into());
+    }
+    header["cwd"] = serde_json::Value::String(cwd.to_owned());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut out = std::io::BufWriter::new(opts.open(dest).map_err(|_| "Cannot stage session file")?);
+    serde_json::to_writer(&mut out, &header).map_err(|_| "Cannot stage session header")?;
+    out.write_all(b"\n").map_err(|_| "Cannot stage session header")?;
+    // Keep historical content, including tool output and original path mentions,
+    // byte-for-byte. Only the resumption workspace in the header changes.
+    std::io::copy(&mut reader, &mut out).map_err(|_| "Cannot stage session history")?;
+    out.flush().map_err(|_| "Cannot flush staged session".into())
+}
+
+pub fn transfer_session_to_remote(host: &str, session_path: &str, remote_cwd: &str, prompt: &str) -> Result<String, String> {
+    validate_transfer_host(host)?;
+    if prompt.trim_start().starts_with('@') {
+        return Err("The first message cannot start with @ (Pi interprets it as an attachment)".into());
+    }
+    let p = local_transfer_path(session_path)?;
+    let header = crate::sessions::session_header(session_path)?;
+    if header.id.is_empty() || header.id.len() > 80
+        || !header.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || crate::sessions::is_subagent_uuid(&header.id)
+    {
+        return Err("Choose a local Pi main session with a valid ID".into());
+    }
+    let dir_expr = remote_dir_expr(remote_cwd)?;
+    let probe = ssh_run(host, &format!(
+        "command -v pi >/dev/null && command -v rmux >/dev/null && cd {dir_expr} && pwd -P"
+    )).map_err(|_| format!("Cannot prepare {host}: check SSH, Pi, RMUX and that the remote project directory exists"))?;
+    let cwd = probe.trim_end_matches('\n');
+    if !cwd.starts_with('/') || cwd.chars().any(char::is_control) {
+        return Err("Remote host did not return an absolute working directory".into());
+    }
+
+    let filename = p.file_name().and_then(|f| f.to_str()).ok_or("Invalid session filename")?;
+    let slug = crate::sessions::encode_dir_name(cwd);
+    let dest_dir = format!(".pi/agent/sessions/{slug}");
+    let clean: String = cwd.trim_start_matches('/').chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
+        .take(120).collect();
+    let sess_name = format!("pi-{clean}-{}", header.id.chars().take(12).collect::<String>());
+    let session = shell_quote(&sess_name);
+    let command = format!(r#"{REMOTE_PATH}exec pi --session "$HOME"/{}"#,
+        shell_quote(&format!("{dest_dir}/{filename}")));
+    let command = if prompt.trim().is_empty() { command } else {
+        format!("{command} -- {}", shell_quote(prompt))
+    };
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|_| "Cannot allocate a private transfer stage")?;
+    let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let local = TransferStage::create(&token)?;
+
+    // Preserve legacy same-ID mirror copying. This never migrates a live
+    // worker or automatically sends a message to restart any task.
+    let mut files = vec![p.clone()];
+    if let Some(parent) = p.parent() {
+        for entry in std::fs::read_dir(parent).map_err(|_| "Cannot list session directory")?.flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_ok_and(|t| t.is_file())
+                || path.extension().is_none_or(|e| e != "jsonl")
+                || !path.file_name().is_some_and(|f| f.to_string_lossy().contains("subagent-task-"))
+            {
                 continue;
             }
-            if let Ok(h) = read_header(&e.path()) {
-                if h.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
-                    files.push(e.path());
-                }
+            if crate::sessions::session_header(path.to_str().unwrap_or(""))
+                .is_ok_and(|h| h.id == header.id)
+            {
+                files.push(path);
             }
         }
     }
-
-    // rewrite local root -> remote cwd, stage to tmp, remember filenames
-    let tmp = std::env::temp_dir().join(format!(
-        "piv-transfer-{}",
-        id.chars().take(12).collect::<String>()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("tmp mkdir: {e}"))?;
-    for f in &files {
-        let content =
-            std::fs::read_to_string(f).map_err(|e| format!("read {}: {e}", f.display()))?;
-        let out = if local_root.is_empty() || local_root == remote_cwd {
-            content
-        } else {
-            content.replace(&local_root, remote_cwd)
-        };
-        let fname = f.file_name().unwrap().to_string_lossy().into_owned();
-        std::fs::write(tmp.join(&fname), out).map_err(|e| format!("write {fname}: {e}"))?;
+    let names = files.iter().map(|f| f.file_name().and_then(|name| name.to_str())
+        .filter(|name| !name.chars().any(char::is_control)).ok_or("Invalid session filename"))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (f, name) in files.iter().zip(&names) {
+        stage_transcript(f, &local.0.join(name), cwd)?;
     }
 
-    // upload via scp reusing the ControlMaster connection
-    let slug = crate::sessions::encode_dir_name(remote_cwd);
-    let dest_dir = format!(".pi/agent/sessions/{slug}/");
-    ssh_run(host, &format!("mkdir -p {}", shell_quote(&format!("~/{dest_dir}"))))?;
-    let scp_args = [
-        "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "ControlMaster=auto",
-        "-o", "ControlPersist=600", "-o", "ControlPath=/tmp/pi-remote-%r@%h:%p",
-        // NOTE: glob must be expanded locally by scp's shell — pass via sh -c
-    ];
-    let out = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "scp {} {} {}:{}",
-            scp_args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "),
-            shell_quote(&tmp.join("*.jsonl").to_string_lossy()),
-            shell_quote(host),
-            shell_quote(&format!("~/{dest_dir}"))
-        ))
-        .output()
-        .map_err(|e| format!("scp failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "scp {}: {}",
-            host,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-
-    // start pi inside a detached rmux session (same naming rule as local:
-    // pi-<encoded-cwd>-<id12>, one rmux session per pi session)
-    let encoded = remote_cwd.trim_start_matches('/').replace('/', "-");
-    let clean: String = encoded
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let id12: String = id.chars().take(12).collect();
-    let sess_name = format!("pi-{clean}-{id12}");
-    let main_fname = p.file_name().unwrap().to_string_lossy().into_owned();
-    let sess_file = format!("$HOME/{dest_dir}{main_fname}");
-    // If the session has subagents, remind the agent to re-spawn them: the
-    // durable extension persists each subagent's progress in the session, so
-    // re-issuing the same tasks resumes from where they left off (no redo).
-    let subagent_count = files.len().saturating_sub(1);
-    let resume_note = if subagent_count > 0 {
-        format!(
-            "\n\n[系统提示] 本会话已从另一台机器转移到当前主机继续运行。你的 {} 个 subagent 进程没有随之迁移。请根据会话中记录的任务清单和持久化进度,逐个重新发起未完成的 subagent 任务(durable 扩展会自动从断点续跑,已完成的部分不要重复执行)。",
-            subagent_count
-        )
-    } else {
-        String::new()
-    };
-    let effective_prompt = match prompt.trim() {
-        "" => resume_note.trim().to_string(),
-        msg => format!("{}{}", msg, resume_note),
-    };
-    let inner = if effective_prompt.is_empty() {
-        format!(
-            "cd {} && pi --session {}",
-            shell_quote(remote_cwd),
-            shell_quote(&sess_file)
-        )
-    } else {
-        format!(
-            "cd {} && pi --session {} {}",
-            shell_quote(remote_cwd),
-            shell_quote(&sess_file),
-            shell_quote(&effective_prompt)
-        )
-    };
-    let start_cmd = format!(
-        "rmux new-session -d -s {} -c {} {}",
-        shell_quote(&sess_name),
-        shell_quote(remote_cwd),
-        shell_quote(&inner)
-    );
-    ssh_run(host, &start_cmd)?;
-
-    let _ = std::fs::remove_dir_all(&tmp);
-    Ok(sess_name)
+    let stage = format!(".pi/agent/.viewer-upload-{token}");
+    let remote_stage = format!(r#""$HOME"/{}"#, shell_quote(&stage));
+    let dest = format!(r#""$HOME"/{}"#, shell_quote(&dest_dir));
+    ssh_run(host, &format!("umask 077; mkdir -p \"$HOME/.pi/agent\" && mkdir {remote_stage}"))?;
+    let result = (|| {
+        let mut args = ssh_master_args();
+        args.push("--".into());
+        args.extend(names.iter().map(|file| local.0.join(file).to_string_lossy().into_owned()));
+        args.push(format!("{host}:{stage}/"));
+        run_command_bounded("scp", &args, std::time::Duration::from_secs(300))
+            .map_err(|_| format!("Could not upload staged history to {host}"))?;
+        let names = names.iter().map(|name| shell_quote(name)).collect::<Vec<_>>().join(" ");
+        // Never overwrite a preexisting transcript or replace another pane.
+        // Atomic hard-link publication (same filesystem) enforces no-clobber
+        // even if a competing process creates a file after the preflight.
+        let publish = format!(
+            r#"umask 077; dest={dest}; src={remote_stage}; mkdir -p "$dest" || exit 1;
+if rmux has-session -t {session} >/dev/null 2>&1; then echo EXISTS; exit 0; fi;
+for f in {names}; do if [ -e "$dest/$f" ] || [ -L "$dest/$f" ]; then echo EXISTS; exit 0; fi; done;
+for f in {names}; do ln "$src/$f" "$dest/" || exit 1; done;
+if rmux new-session -d -s {session} -c {} {}; then echo STARTED; else echo COPIED; fi"#,
+            shell_quote(cwd), shell_quote(&command),
+        );
+        let final_status = ssh_run(host, &publish)
+            .map_err(|_| "Transfer could not finish; inspect the target before retrying".to_owned())?;
+        match final_status.lines().last() {
+            Some("STARTED") => Ok(sess_name),
+            Some("EXISTS") => Err(format!("Session already exists on {host}; nothing overwritten")),
+            Some("COPIED") => Err(format!("History copied to {host}, but RMUX did not start. Refresh that host and use Open TUI")),
+            _ => Err("Unknown transfer result; inspect the target before retrying".into()),
+        }
+    })();
+    // Cleanup is scoped to the single random staging path owned by this call.
+    // A lost connection may leave only that private staging directory behind.
+    let _ = ssh_run(host, &format!("rm -rf -- {remote_stage}"));
+    result
 }
 
 #[cfg(test)]

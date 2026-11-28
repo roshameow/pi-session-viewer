@@ -158,7 +158,7 @@ try {
 
   async function click(label){const a=anchor(label);assert.ok(a,`missing anchor ${label}`);let prevented=false;await a.props.onClick({preventDefault(){prevented=true;}});assert.equal(prevented,true);render();}
 
-  const local=['file:///tmp/report%20one.pdf','file://localhost/tmp/report.pdf','/tmp/report.pdf','~/reports/report.pdf','./artifacts/report.pdf','../output.csv','notes.md','README.md:12:3','src/file.ts:12','artifacts/report.html','file:///tmp/report%20with%20images.htm'];
+  const local=['file:///tmp/report%20one.pdf','file://localhost/tmp/report.pdf','/tmp/report.pdf','~/reports/report.pdf','./artifacts/report.pdf','../output.csv','notes.md','README.md:12:3','src/file.ts:12','artifacts/report.html','file:///tmp/report%20with%20images.htm','artifacts/diagram.svg','file:///tmp/audio%20sample.wav'];
   fixture(markdown(local.map((href,i)=>`[local${i}](${href})`).join(' ')));
   assert.equal(f.calls.length,0,'render must never open files');
   for(const [i,href] of local.entries()){

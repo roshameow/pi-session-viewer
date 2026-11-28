@@ -6,6 +6,9 @@ use crate::{remote, sessions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "local_media_type.rs"]
+mod media_type;
+
 #[tauri::command]
 pub async fn open_local_file(href: String, session_path: String) -> Result<String, String> {
     local_file_action(href, session_path, LocalAction::Open).await
@@ -334,6 +337,7 @@ fn resolve_target(href: &str, cwd: &Path, home: Option<&Path>) -> Result<PathBuf
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FileKind {
     Html,
+    Svg,
     Markdown,
     Text,
     Document,
@@ -369,6 +373,9 @@ fn file_kind(path: &Path) -> Option<FileKind> {
     let ext = extension_name(path)?;
     if matches!(ext.as_str(), "html" | "htm") {
         return Some(FileKind::Html);
+    }
+    if ext == "svg" {
+        return Some(FileKind::Svg);
     }
     if matches!(ext.as_str(), "md" | "markdown" | "mdx") {
         // An exact filename like notes.md:12 is not a Markdown association.
@@ -436,7 +443,6 @@ fn file_kind(path: &Path) -> Option<FileKind> {
             | "sass"
             | "less"
             | "xml"
-            | "svg"
             | "ini"
             | "cfg"
             | "conf"
@@ -579,10 +585,16 @@ fn dangerous_extension(path: &Path) -> bool {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OpenRoute {
+    DefaultHandler,
+    TextEditor,
+    Browser,
+}
+
 struct OpenTarget {
     path: PathBuf,
-    force_text: bool,
-    html: bool,
+    route: OpenRoute,
     opener_path: PathBuf,
 }
 
@@ -607,44 +619,51 @@ fn validate_target(path: &Path) -> Result<OpenTarget, String> {
     if dangerous_extension(path) || dangerous_extension(&canonical) {
         return Err("Opening programs, installers, or application bundles is not allowed".into());
     }
-    let mut force_text = false;
-    let mut html = false;
+    let mut route = OpenRoute::DefaultHandler;
     if metadata.is_file() {
-        // Both alias and actual target must be explicitly safe.
-        file_kind(path).ok_or("Unknown or binary file type is not supported")?;
-        let canonical_kind =
-            file_kind(&canonical).ok_or("Unknown or binary target file type is not supported")?;
-        // Linux has no supported forced-text launcher. Never rely on a script's
-        // default handler, even when executable permissions are not set.
-        if !cfg!(target_os = "macos") && (script_extension(path) || script_extension(&canonical)) {
+        let alias_kind = file_kind(path);
+        // Explicit policy wins over platform types (e.g. .ts is source code
+        // here even when macOS recognizes the suffix as a transport stream).
+        // A new format may use the native media fallback only for the real file.
+        let canonical_kind = file_kind(&canonical)
+            .or_else(|| media_type::is_known_media(&canonical).then_some(FileKind::Document))
+            .ok_or("Unknown or binary target file type is not supported")?;
+        // A symlink with an unknown *different* suffix cannot borrow the real
+        // file's classification. Same-suffix aliases use the checked real type.
+        if alias_kind.is_none() && path.extension() != canonical.extension() {
+            return Err("Unknown file type for local file alias".into());
+        }
+        let script_alias = script_extension(path);
+        if !cfg!(target_os = "macos") && (script_alias || script_extension(&canonical)) {
             return Err("Opening script files safely is unsupported on this platform".into());
         }
-        html = canonical_kind == FileKind::Html;
-        // Ordinary Markdown respects its own system association (VS Code,
-        // Insiders, or any user preference), not the default plain-text editor.
-        // A script-looking alias must not bypass the forced-text guard either.
-        force_text = cfg!(target_os = "macos")
-            && (canonical_kind == FileKind::Text
-                || (canonical_kind == FileKind::Markdown && script_extension(path)));
+        route = match canonical_kind {
+            FileKind::Text if cfg!(target_os = "macos") => OpenRoute::TextEditor,
+            FileKind::Markdown | FileKind::Svg if cfg!(target_os = "macos") && script_alias => {
+                OpenRoute::TextEditor
+            }
+            FileKind::Html | FileKind::Svg => OpenRoute::Browser,
+            _ => OpenRoute::DefaultHandler,
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             if metadata.permissions().mode() & 0o111 != 0 {
                 if cfg!(target_os = "macos") && canonical_kind == FileKind::Markdown {
-                    force_text = true;
+                    route = OpenRoute::TextEditor;
                 }
-                if !force_text {
+                if route != OpenRoute::TextEditor {
                     return Err("Opening executable files is not allowed".into());
                 }
             }
         }
     }
-    // Keep an ordinary HTML link at its original absolute location so relative
+    // Keep an ordinary HTML/SVG link at its original absolute location so relative
     // images/styles resolve beside that file, not beside an import/temp copy.
-    // For a file symlink alias, open the real HTML and its real asset parent:
-    // aliases may live elsewhere or even have a non-HTML extension. Directory
+    // For a file symlink alias, open the real file and its real asset parent:
+    // aliases may live elsewhere or have a different safe extension. Directory
     // symlinks are retained for ordinary files (their sibling assets still work).
-    let opener_path = if html
+    let opener_path = if route == OpenRoute::Browser
         && !std::fs::symlink_metadata(path)
             .map_err(|e| format!("Cannot inspect local target: {e}"))?
             .file_type()
@@ -653,7 +672,7 @@ fn validate_target(path: &Path) -> Result<OpenTarget, String> {
         let text = path.to_str().ok_or("Local target path is not UTF-8")?;
         clean_text(text)?;
         if !path.is_absolute() {
-            return Err("HTML target path must be absolute".into());
+            return Err("Browser preview path must be absolute".into());
         }
         path.to_path_buf()
     } else {
@@ -661,8 +680,7 @@ fn validate_target(path: &Path) -> Result<OpenTarget, String> {
     };
     Ok(OpenTarget {
         path: canonical,
-        force_text,
-        html,
+        route,
         opener_path,
     })
 }
@@ -703,7 +721,7 @@ fn opener_command(
     #[cfg(target_os = "macos")]
     {
         let mut command = Command::new("/usr/bin/open");
-        if target.html {
+        if target.route == OpenRoute::Browser {
             let lookup_error = |reason| {
                 format!("Cannot find the configured default browser: {reason}. Choose a default web browser in macOS System Settings, then try again")
             };
@@ -712,7 +730,7 @@ fn opener_command(
                 return Err(lookup_error("invalid application path".into()));
             }
             command.arg("-a").arg(app);
-        } else if target.force_text {
+        } else if target.route == OpenRoute::TextEditor {
             command.arg("-t");
         }
         command.arg("--").arg(&target.opener_path);
@@ -723,8 +741,8 @@ fn opener_command(
         // Linux uses its existing default handler, not macOS browser lookup.
         // HTML keeps its asset base; scripts/executables remain denied above.
         let _ = browser;
-        debug_assert!(!target.force_text);
-        debug_assert!(!target.html || target.opener_path.is_absolute());
+        debug_assert_ne!(target.route, OpenRoute::TextEditor);
+        debug_assert!(target.opener_path.is_absolute());
         let mut command = Command::new("xdg-open");
         command.arg(&target.opener_path);
         Ok(command)
@@ -905,7 +923,8 @@ mod local_links_tests {
                                     target.as_os_str()
                                 ]
                             );
-                        } else if file_kind(target) == Some(FileKind::Html) {
+                        } else if matches!(file_kind(target), Some(FileKind::Html | FileKind::Svg))
+                        {
                             assert_eq!(
                                 args,
                                 vec![
@@ -1367,6 +1386,103 @@ mod local_links_tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn svg_uses_browser_preview_and_keeps_original_asset_base() {
+        let f = Fixture::new();
+        for name in ["diagram.svg", "图表 UPPER.SVG"] {
+            let svg = f.file(name);
+            std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="green"/></svg>"#).unwrap();
+            open_with(
+                &name.replace(' ', "%20"),
+                f.session.to_str().unwrap(),
+                &f.roots,
+                None,
+                fake_browser,
+                |command| {
+                    use std::ffi::OsStr;
+                    assert_eq!(command.get_program(), "/usr/bin/open");
+                    assert_eq!(
+                        command.get_args().collect::<Vec<_>>(),
+                        [
+                            OsStr::new("-a"),
+                            OsStr::new("/Applications/Fake Browser.app"),
+                            OsStr::new("--"),
+                            svg.as_os_str()
+                        ]
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_media_type_fallback_does_not_need_new_suffix_rules() {
+        let f = Fixture::new();
+        // System-defined image/audio/movie formats not in our portable table.
+        for name in ["scan.jp2", "sample.wav", "clip.mp4"] {
+            let file = f.file(name);
+            assert!(file_kind(&file).is_none());
+            assert!(media_type::is_known_media(&file), "{name}");
+            let target = validate_target(&file).unwrap();
+            assert_eq!(target.route, OpenRoute::DefaultHandler, "{name}");
+            let command =
+                opener_command(&target, || panic!("media uses its configured app")).unwrap();
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [std::ffi::OsStr::new("--"), target.path.as_os_str()]
+            );
+        }
+        for name in [
+            "unknown.viewer-test-no-such-type",
+            "data.bin",
+            "archive.zip",
+        ] {
+            let file = f.file(name);
+            assert!(!media_type::is_known_media(&file), "{name}");
+            assert!(validate_target(&file).is_err(), "{name}");
+        }
+        assert_eq!(
+            validate_target(&f.file("source.ts")).unwrap().route,
+            OpenRoute::TextEditor
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn media_aliases_and_executable_modes_cannot_bypass_open_guards() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let f = Fixture::new();
+        let svg = f.file("real.svg");
+        symlink(&svg, f.cwd.join("image-alias.md")).unwrap();
+        f.expect("image-alias.md", &svg);
+        let script = f.file("script.sh");
+        symlink(&script, f.cwd.join("script-alias.svg")).unwrap();
+        f.expect("script-alias.svg", &script);
+        let browser_alias = f.cwd.join("never-launch.command");
+        symlink(&svg, &browser_alias).unwrap();
+        assert!(validate_target(&browser_alias).is_err());
+
+        let fallback = f.file("media.wav");
+        let media_alias = f.cwd.join("sound.wav");
+        symlink(&fallback, &media_alias).unwrap();
+        assert_eq!(
+            validate_target(&media_alias).unwrap().route,
+            OpenRoute::DefaultHandler
+        );
+        let unknown_alias = f.cwd.join("looks-like.unknown-viewer-test-format");
+        symlink(&fallback, &unknown_alias).unwrap();
+        assert!(validate_target(&unknown_alias).is_err());
+
+        for file in [&svg, &fallback] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(validate_target(file).is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn browser_lookup_failure_is_actionable_and_never_launches_a_fallback() {
         let f = Fixture::new();
         f.file("page.html");
@@ -1469,7 +1585,7 @@ mod local_links_tests {
             symlink(&html, f.cwd.join(alias)).unwrap();
             f.expect(alias, &html); // Fixture verifies browser route on macOS.
             let target = validate_target(&f.cwd.join(alias)).unwrap();
-            assert!(target.html);
+            assert_eq!(target.route, OpenRoute::Browser);
             assert_eq!(target.opener_path, canonical);
         }
         let script = f.file("source.py");

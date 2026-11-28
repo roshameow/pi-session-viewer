@@ -832,17 +832,20 @@ async fn transfer_session_to_remote(
     remote_cwd: String,
     prompt: String,
 ) -> Result<String, String> {
-    // refuse to transfer a session that has a live local pi appending to it —
-    // two pis writing the same jsonl corrupts it
-    if sessions::running_set().lock().map(|s| s.contains(&session_path)).unwrap_or(false) {
-        return Err("this session has a running desktop conversation — abort it first".into());
-    }
-    if sessions::session_has_live_terminal_pi(&session_path) {
-        return Err("this session is alive in a local terminal/rmux — detach or close it first".into());
-    }
-    spawn_blocking(move || remote::transfer_session_to_remote(&host, &session_path, &remote_cwd, &prompt))
-        .await
-        .map_err(|e| e.to_string())?
+    spawn_blocking(move || remote::with_current_source(|| {
+        remote::validate_transfer_host(&host)?;
+        let canonical = remote::local_transfer_path(&session_path)?;
+        let canonical = canonical.to_str().ok_or("Invalid session path")?;
+        for path in [session_path.as_str(), canonical] {
+            if sessions::running_set().lock().map_err(|_| "Cannot check local session state")?.contains(path)
+                || sessions::session_has_live_terminal_pi(path)
+            {
+                return Err("Close the running local session before transferring it".into());
+            }
+            if canonical == session_path { break; }
+        }
+        remote::transfer_session_to_remote(&host, canonical, &remote_cwd, &prompt)
+    })).await.map_err(|e| e.to_string())?
 }
 
 /// Open the session in a terminal. With rmux installed, the pi process runs in
@@ -905,7 +908,8 @@ fn start_remote_pi(host: &str, cwd: &str, session_path: &str) -> Result<String, 
     // session outside the tree synced by the desktop.
     let sess_file = format!("\"$HOME\"/.pi/agent/{}", shell_quote(&rel));
     let inner = format!(
-        "cd {} && pi --session {}",
+        "{}cd {} && pi --session {}",
+        remote::REMOTE_PATH,
         shell_quote(cwd),
         sess_file
     );

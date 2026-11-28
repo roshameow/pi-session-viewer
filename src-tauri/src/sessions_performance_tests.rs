@@ -753,6 +753,36 @@ fn discovery_readers_small_preambles_reduce_actual_read_bytes() {
 }
 
 #[test]
+fn mirror_headers_skip_legacy_prompt_io_and_keep_bounded_parse_semantics() {
+    let prompt = serde_json::json!({"type":"message", "message":{
+        "role":"user", "content": "例".repeat(3000)
+    }});
+    let data = format!("{HEADER}\r\n{prompt}\r\n{}", "x".repeat(32 * 1024));
+    let header_bytes = Cell::new(0);
+    let header = read_mirror_info(Counted { input: Cursor::new(data.as_bytes()), bytes: &header_bytes }, false);
+    let prompt_bytes = Cell::new(0);
+    let full = read_mirror_info(Counted { input: Cursor::new(data.as_bytes()), bytes: &prompt_bytes }, true);
+    assert_eq!(header.id.as_deref(), Some("fixture"));
+    assert_eq!((header.id, header.cwd), (full.id, full.cwd));
+    assert!(header.first_msg.is_none());
+    assert_eq!(full.first_msg.unwrap(), format!("{}…", "例".repeat(400)));
+    assert_eq!(header_bytes.get(), 1024);
+    assert_eq!(prompt_bytes.get(), 12 * 1024);
+
+    // Keep the first user prompt even if it precedes the first valid header.
+    let late = format!("not JSON\n{USER}\n{HEADER}\n");
+    let full = read_mirror_info(late.as_bytes(), true);
+    assert_eq!(full.id.as_deref(), Some("fixture"));
+    assert!(full.first_msg.is_some());
+    for include_prompt in [false, true] {
+        let late = format!("{}{HEADER}", "\n".repeat(21));
+        assert!(read_mirror_info(late.as_bytes(), include_prompt).id.is_none());
+        let clipped = format!("{}{HEADER}", " ".repeat(16 * 1024));
+        assert!(read_mirror_info(clipped.as_bytes(), include_prompt).id.is_none());
+    }
+}
+
+#[test]
 fn preamble_cache_reads_once_invalidates_and_does_not_cross_roots() {
     let root = std::env::temp_dir().join(format!(
         "viewer-preamble-{}-{}",

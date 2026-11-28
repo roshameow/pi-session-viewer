@@ -67,6 +67,12 @@ function SessionItem({
         e.preventDefault();
         onContextMenu?.(s, e.clientX, e.clientY);
       }}
+      onKeyDown={(e) => {
+        if (!onContextMenu || !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return;
+        e.preventDefault();
+        const rect = e.currentTarget.getBoundingClientRect();
+        onContextMenu(s, rect.left, rect.bottom);
+      }}
       title={`${s.cwd}\n${s.path}\n${
         s.running
           ? s.inRmux
@@ -183,7 +189,7 @@ export const Sidebar = React.memo(function Sidebar({
   onDeleteSession: (path: string) => Promise<void> | void;
   onDetachFromRmux: (path: string) => Promise<void> | void;
   onKillRmuxSession: (path: string) => Promise<void> | void;
-  onTransferToRemote: (path: string) => Promise<void> | void;
+  onTransferToRemote: (path: string, host: string) => Promise<void> | void;
   onOpenConfig: () => void;
   showConfig: boolean;
   onOpenDataAccess?: () => void;
@@ -204,7 +210,9 @@ export const Sidebar = React.memo(function Sidebar({
   const [mainLimit, setMainLimit] = useScopedState(pageScope, () => SESSION_PAGE_SIZE);
   const [subLimit, setSubLimit] = useScopedState(pageScope, () => SESSION_PAGE_SIZE);
   const [groupLimits, setGroupLimits] = useScopedState(pageScope, () => new Map<string, number>());
-  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; s: SessionMeta } | null>(null);
+  const [ctxMenu, setCtxMenu] = useScopedState<{ x: number; y: number; s: SessionMeta } | null>(sourceScope, () => null);
+  const [transferMenu, setTransferMenu] = useScopedState(sourceScope, () => false);
+  const transferToggle = useRef<HTMLButtonElement>(null);
   const [confirmingKill, setConfirmingKill] = useState(false);
   const [remoteMenu, setRemoteMenu] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -215,10 +223,15 @@ export const Sidebar = React.memo(function Sidebar({
     const close = () => {
       setCtxMenu(null);
       setConfirmingKill(false);
+      setTransferMenu(false);
       setRemoteMenu(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setCtxMenu(null);
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (ctxMenu && transferMenu) {
+        setTransferMenu(false);
+        transferToggle.current?.focus();
+      } else close();
     };
     window.addEventListener("click", close);
     window.addEventListener("keydown", onKey);
@@ -226,7 +239,7 @@ export const Sidebar = React.memo(function Sidebar({
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKey);
     };
-  }, [ctxMenu]);
+  }, [ctxMenu, remoteMenu, transferMenu, setCtxMenu, setTransferMenu]);
 
   // resizable sidebar width (persisted)
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
@@ -534,8 +547,11 @@ export const Sidebar = React.memo(function Sidebar({
             Lists initially show {SESSION_PAGE_SIZE} sessions. Show more adds up to {SESSION_PAGE_SIZE} rows; search checks all sessions.
             {selectedSessionPath && " The selected session is kept visible."}
           </div>
-          {loadingSessions ? (
-            <div className="empty">Loading…</div>
+          {loadingSessions && sessions.length > 0 && (
+            <div className="subagent-parent" role="status">Showing recent list · refreshing…</div>
+          )}
+          {loadingSessions && sessions.length === 0 ? (
+            <div className="empty" role="status">Loading sessions…</div>
           ) : (
             <>
               {selectedSession && !selectedInLists && (
@@ -545,6 +561,7 @@ export const Sidebar = React.memo(function Sidebar({
                     justFinished={justFinishedFn(selectedSession.path)}
                     onContextMenu={(s, x, y) => {
                       setConfirmingDelete(false);
+                      setTransferMenu(false);
                       setCtxMenu({ x, y, s });
                     }} />
                   {selectedSession.isSubagent && <div className="subagent-parent">
@@ -598,6 +615,7 @@ export const Sidebar = React.memo(function Sidebar({
                         justFinished={justFinishedFn(s.path)}
                         onContextMenu={(s, x, y) => {
                           setConfirmingDelete(false);
+                          setTransferMenu(false);
                           setCtxMenu({ x, y, s });
                         }}
                       />
@@ -676,6 +694,7 @@ export const Sidebar = React.memo(function Sidebar({
                         onContextMenu={(s, x, y) => {
                           setConfirmingDelete(false);
                           setConfirmingKill(false);
+                          setTransferMenu(false);
                           setCtxMenu({ x, y, s });
                         }}
                         justFinished={justFinishedFn(s.path)}
@@ -705,8 +724,8 @@ export const Sidebar = React.memo(function Sidebar({
         <div
           className="ctx-menu"
           style={{
-            left: Math.min(ctxMenu.x, window.innerWidth - 220),
-            top: Math.min(ctxMenu.y, window.innerHeight - 160),
+            left: Math.max(4, Math.min(ctxMenu.x, window.innerWidth - 288)),
+            top: Math.max(4, Math.min(ctxMenu.y, window.innerHeight - (transferMenu ? 340 : 260))),
           }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -772,21 +791,30 @@ export const Sidebar = React.memo(function Sidebar({
             </button>
           )}
           {!ctxMenu.s.isSubagent && !remoteHost && ctxMenu.s.engine !== "agy" && (
-            <button
-              className="ctx-item"
-              title="Copy this session (+ its subagents) to the remote host and keep running there"
-              onClick={async () => {
-                const p = ctxMenu.s.path;
-                setCtxMenu(null);
-                try {
-                  await onTransferToRemote(p);
-                } catch {
-                  /* handled by App */
-                }
-              }}
-            >
-              <span>🌐</span> Transfer to Remote…
-            </button>
+            <>
+              <button
+                ref={transferToggle}
+                className="ctx-item"
+                aria-expanded={transferMenu}
+                disabled={!remoteHosts.length}
+                title={remoteHosts.length ? "Choose where to copy this session" : "No remote hosts configured"}
+                onClick={() => setTransferMenu(!transferMenu)}
+              >
+                <span aria-hidden="true">{transferMenu ? "▾" : "▸"}</span> Transfer to Remote…
+              </button>
+              {transferMenu && (
+                <div className="ctx-host-list" role="group" aria-label="Transfer destination">
+                  {remoteHosts.map(host => (
+                    <button key={host} className="ctx-item" onClick={() => {
+                      const path = ctxMenu.s.path;
+                      setTransferMenu(false);
+                      setCtxMenu(null);
+                      void onTransferToRemote(path, host);
+                    }}>{host}</button>
+                  ))}
+                </div>
+              )}
+            </>
           )}
           <button
             className={`ctx-item danger ${confirmingDelete ? "confirm" : ""}`}

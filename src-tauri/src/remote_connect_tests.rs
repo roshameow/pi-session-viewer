@@ -279,3 +279,44 @@ fn fake_sync_fixture_deletes_managed_leaves_but_preserves_excluded_cache() {
         assert_eq!(std::fs::read(root.0.join(path)).unwrap(), b"excluded local fixture");
     }
 }
+
+#[test]
+fn verified_empty_remote_cache_is_browsable_without_resync() {
+    let root = Fixture::new("empty");
+    std::fs::create_dir(root.0.join("sessions")).unwrap();
+    assert!(!usable_cache(&root.0));
+    sync_remote_at("empty-fixture", &root.0, |_, _| Ok(capture())).unwrap();
+    assert!(usable_cache(&root.0));
+    assert!(last_success(&root.0).is_some());
+}
+
+#[test]
+fn transfer_resolves_home_literally_and_hardens_ssh_for_each_alias() {
+    assert_eq!(remote_dir_expr("~/Code/it's here").unwrap(), "\"$HOME\"/'Code/it'\\''s here'");
+    assert_eq!(remote_dir_expr("/home/fixture/Code").unwrap(), "/home/fixture/Code");
+    for invalid in ["", "foo", "~someone/secret", "/a\nb", " /path"] {
+        assert!(remote_dir_expr(invalid).is_err(), "{invalid:?}");
+    }
+    for host in ["mini-fixture", "wsl-fixture"] {
+        let attach = remote_attach_cmd(host, "/synthetic", "target");
+        assert!(attach.contains(&format!("StrictHostKeyChecking=yes {host} ")));
+        assert!(attach.contains(".local/bin"));
+    }
+}
+
+#[test]
+fn stage_transfer_preserves_original_messages_and_does_not_overwrite() {
+    let root = Fixture::new("transfer-copy");
+    let src = root.0.join("original.jsonl");
+    let out = root.0.join("staged.jsonl");
+    let tail = "{\"type\":\"message\",\"content\":\"/original/path\"}\n";
+    let original = format!("{{\"type\":\"session\",\"id\":\"test-fixture\",\"cwd\":\"/original\"}}\n{tail}");
+    std::fs::write(&src, &original).unwrap();
+    stage_transcript(&src, &out, "/remote/with ' quote").unwrap();
+    let staged = std::fs::read_to_string(&out).unwrap();
+    let (head, rest) = staged.split_once('\n').unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(head).unwrap()["cwd"], "/remote/with ' quote");
+    assert_eq!(rest, tail);
+    assert!(stage_transcript(&src, &out, "/other").is_err());
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), original);
+}

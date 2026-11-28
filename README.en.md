@@ -25,6 +25,12 @@ npm run demo
 
 Open `/demo.html`. The demo renders the actual sidebar and conversation components with synthetic sessions. It never reads your session directory or calls a model. Requires Node.js 22+.
 
+## Sidebar lists, remote hosts, and file previews
+
+- **Main sessions in the sidebar:** Recently visited projects in the same source show their cached list while it refreshes. A first visit still needs an inventory scan. This does not change conversation-body loading.
+- **Multiple remote hosts:** Switch between Mac and Windows/WSL sources in the sidebar. For a local Pi main session, choose **Transfer to Remote… → host**. See [remote setup and transfer](docs/remote-sources.md).
+- **Local SVG and media:** SVG previews in the default browser; recognized image, audio, and video formats use their macOS associations. Source files still open as text. See [file opening rules](docs/local-file-links.md).
+
 ## 0.1.17 Unicode rmux names and empty inventories
 
 Fix Chinese/emoji rmux names crashing inventory reads and making every project/session list appear empty. Worker failures now surface as errors instead of successful empty arrays. No session deletion or re-import is required.

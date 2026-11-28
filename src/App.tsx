@@ -106,6 +106,9 @@ export default function App() {
   const projectRef = useRef<string | null>(null);
   const activePathRef = useRef<string | null>(null);
   const sessionPathsRef = useRef<Set<string>>(new Set());
+  // Display-only snapshots for recently visited projects in this source epoch.
+  // Never authorize file/process actions from these rows before revalidation.
+  const sidebarLists = useRef(new Map<string, SessionMeta[]>());
   const detailRef = useRef<SessionDetail | null>(null);
   detailRef.current = detail;
   const pageRequestRef = useRef<DetailPageRequest>({ filter: "default" });
@@ -150,9 +153,14 @@ export default function App() {
     detailRef.current = null;
     setSelectedProject(key);
     sessionPathsRef.current.clear();
-    setSessions([]);
+    const cached = key ? sidebarLists.current.get(key) : undefined;
+    if (key && cached) {
+      sidebarLists.current.delete(key);
+      sidebarLists.current.set(key, cached);
+    }
+    setSessions(cached ?? []);
     setDetail(null);
-    setLoadingSessions(false);
+    setLoadingSessions(key !== null);
     clearLive();
   }, [clearLive, resetPages]);
 
@@ -182,6 +190,12 @@ export default function App() {
       const ss = await q.request(token, `sessions:${projectKey}`, () => api.listSessions(projectKey));
       if (cancelled() || !valid(token)) return;
       sessionPathsRef.current = new Set(ss.map(s => s.path));
+      const recent = sidebarLists.current;
+      recent.delete(projectKey);
+      // Bound retained metadata, and never cache a partial list: search must
+      // continue to cover the entire project whenever rows are shown.
+      if (ss.length <= 2500) recent.set(projectKey, ss);
+      if (recent.size > 4) recent.delete(recent.keys().next().value!);
       setSessions(prev => sameSessions(prev, ss) ? prev : ss);
       // Reconcile externally started/stopped sessions without touching a local
       // streamed turn or its events. This also releases idle draft insertion.
@@ -346,6 +360,7 @@ export default function App() {
     detailRef.current = null;
     setProjects([]);
     setSelectedProject(null);
+    sidebarLists.current.clear();
     sessionPathsRef.current.clear();
     setSessions([]);
     setLoadingSessions(false);
@@ -643,28 +658,24 @@ export default function App() {
   const onKillRmuxSession = useCallback((path: string) => performAction(path, api.killRmuxSession), [performAction]);
   const onDeleteSession = useCallback((path: string) => performAction(path, api.deleteSession, true), [performAction]);
 
-  const onTransferToRemote = useCallback(async (path: string) => {
+  const onTransferToRemote = useCallback(async (path: string, host: string) => {
     const q = sequenceRef.current;
     const token = q.capture("project");
-    if (!valid(token) || !sessionPathsRef.current.has(path)) return;
+    const eligible = () => valid(token) && !sourceRef.current && sessionPathsRef.current.has(path);
+    if (!eligible() || !remoteHosts.includes(host)) return;
+    const row = sessions.find(s => s.path === path);
+    if (!row || row.isSubagent || row.engine === "agy") return;
     try {
-      const hosts = remoteHosts.length ? remoteHosts : await api.listRemoteHosts();
-      if (!valid(token)) return;
-      if (!hosts.length) { setError("No remote hosts configured (~/.pi-session-viewer.json)"); return; }
-      const host = hosts.length === 1 ? hosts[0] : prompt(`Transfer to which host?\n${hosts.join("\n")}`, hosts[0]);
-      if (!host || !valid(token)) return;
-      const d = await q.request(token, `transfer-detail:${path}`, () => api.sessionDetailPage(path));
-      if (!valid(token)) return;
-      const base = (d.cwd || "").split("/").filter(Boolean).pop() || "project";
-      const remoteCwd = prompt(`Remote working directory on ${host}:`, `~/Project/${base}`);
-      if (!remoteCwd || !valid(token)) return;
-      const msg = prompt("First message to send after transfer (empty = just resume interactively):", "") ?? "";
-      if (!valid(token)) return;
+      const base = row.cwd.split("/").filter(Boolean).pop() || "project";
+      const remoteCwd = prompt(`Existing working directory on ${host} (absolute or ~/…):`, `~/Code/${base}`)?.trim();
+      if (!remoteCwd || !eligible()) return;
+      const msg = prompt(`First message to send on ${host} (empty = just resume):`, "");
+      if (msg === null || !eligible()) return;
       const sess = await api.transferSessionToRemote(path, host, remoteCwd, msg);
       if (!valid(token)) return;
-      alert(`Transferred to ${host}.\nrmux session: ${sess}\nAttach locally: ssh -t ${host} 'rmux attach -t ${sess}'`);
+      alert(`Transferred to ${host}.\nrmux session: ${sess}\nSwitch to ${host} in the sidebar and refresh to find it.`);
     } catch (e) { if (valid(token)) setError(String(e)); }
-  }, [remoteHosts, valid]);
+  }, [remoteHosts, sessions, valid]);
 
   const onRefresh = useCallback(() => {
     const token = sequenceRef.current.capture();

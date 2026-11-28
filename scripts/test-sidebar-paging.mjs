@@ -96,6 +96,30 @@ try {
     };
     return api.render();
   }
+  globalThis.window = { innerWidth: 1280, innerHeight: 820 };
+  let transfer = [];
+  const local = fixture([session(0)], { remoteHosts: ['mini-fixture', 'wsl-fixture'],
+    onTransferToRemote: (...args) => transfer.push(args) });
+  local.rows()[0].props.onContextMenu({ preventDefault() {}, clientX: 180, clientY: 300 });
+  local.render().click('▸ Transfer to Remote…');
+  assert.match(local.html, /aria-label="Transfer destination"/);
+  assert.match(local.html, /wsl-fixture/);
+  assert.deepEqual(transfer, [], 'opening host list must not dispatch');
+  local.click('wsl-fixture');
+  assert.deepEqual(transfer, [['/fixture/0.jsonl', 'wsl-fixture']]);
+  assert.doesNotMatch(local.html, /aria-label="Transfer destination"/);
+  local.rows()[0].props.onContextMenu({ preventDefault() {}, clientX: 180, clientY: 300 });
+  local.render().click('▸ Transfer to Remote…');
+  local.render({ remoteHost: 'mini-fixture' });
+  assert.doesNotMatch(local.html, /aria-label="Transfer destination"/);
+  console.log('PASS transfer host choices dispatch only the explicit destination and clear on source switch');
+  const warming = fixture([session(1)], { loadingSessions: true });
+  assert.equal(warming.rows().length, 1, 'refresh must not hide listed sessions');
+  assert.match(warming.html, /Showing recent list · refreshing/);
+  warming.render({ sessions: [] });
+  assert.equal(warming.rows().length, 0);
+  assert.match(warming.html, /Loading sessions/);
+  console.log('PASS Sidebar shows rows during revalidation instead of a loading-only screen');
   // Optional launcher props stay out of defaults so legacy paging fixtures
   // retain their original DOM bound. Icon-only actions must be found by title,
   // not empty child text (Config and other SVG buttons also have empty text).
