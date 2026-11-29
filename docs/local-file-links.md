@@ -7,7 +7,7 @@
 - 本地目标文件不存在、系统打开失败或文件类型不支持时，在链接附近显示错误，不自动重试或提升系统权限。
 - 远程会话、纯浏览器预览和未就绪来源不能把远端路径当成本机文件打开。不会自动 SSH、下载或打开远程缓存里的同名文件。
 - `#L…` 或行列标记不意味着跳转代码行；打开的是文件。详情取决于操作系统和默认编辑器，不保证行号定位。
-- macOS 普通非可执行 Markdown 按自己的系统文件关联打开（如 VS Code／Insiders）；脚本／其他源码文本仍按文本查看，避免按脚本自身的关联程序执行。应用包、未知可执行文件及危险类型不会作为程序运行。其他平台的文件打开支持有明确限制，不声称已端到端验证。
+- macOS 普通非可执行 Markdown 按自己的系统文件关联打开（如 VS Code／Insiders）；脚本／其他源码文本仍按文本查看，避免按脚本自身的关联程序执行。macOS 上直接链接到本机标准 `.app` 根目录时，查看器会显示实际路径并要求原生确认，默认取消；不会直接运行应用包里的二进制。其他平台的文件打开支持有明确限制，不声称已端到端验证。
 - 仅点击时调用文件打开命令。查看器不为渲染链接而扫描目录、读取文件内容或发送文件到模型；用户打开文件仍须遵守 macOS 原有授权。
 
 ## 常见链接与平台范围
@@ -28,14 +28,18 @@ macOS 按文件类型决定打开方式，不按“能不能读成文本”判�
 | Markdown | 系统 Markdown 关联（如 VS Code／Insiders） |
 | 源码及普通文本 | 默认文本编辑器；明确的源码规则优先于系统媒体类型（如 `.ts`） |
 
-`.html`／`.htm` 报告使用系统 HTTPS 默认浏览器打开（Safari 是默认时使用 Safari），保留原始报告位置以解析相对资源；详见 [HTML 与图片说明](html-reports.md)。SVG 同样按原文件位置打开。浏览器预览使用浏览器自身的安全规则，只打开可信的 HTML／SVG。右键“在 Finder 中显示”走独立的原生定位操作，见[文件链接操作](file-link-actions.md)。未知或不支持的二进制类型、程序、安装器及应用包会被拒绝，符号链接也按实际目标类型检查，不会从被拒绝的目标改开另一份文件。
+`.html`／`.htm` 报告使用系统 HTTPS 默认浏览器打开（Safari 是默认时使用 Safari），保留原始报告位置以解析相对资源；详见 [HTML 与图片说明](html-reports.md)。SVG 同样按原文件位置打开。浏览器预览使用浏览器自身的安全规则，只打开可信的 HTML／SVG。右键“在 Finder 中显示”走独立的原生定位操作，见[文件链接操作](file-link-actions.md)。未知或不支持的二进制类型、程序和安装器仍不能通过文件链接执行，符号链接也按实际目标类型检查，不会从被拒绝的目标改开另一份文件。
 
 Linux 使用绝对路径调用 `xdg-open`，拒绝脚本及可执行文件；尚未验证原生桌面效果。Windows 的本地打开命令明确返回不支持，不通过 `cmd /c` 拼接文件路径。网络主机的 `file://`、协议相对路径、危险／未知 URI 协议、控制字符和不支持的文件 URI 查询／片段不作为本地文件打开。
 
 本功能与“记住数据目录授权”的读取入口不同：打开外部默认应用不是给所有 Pi/Python 任务授予该目录的永久权限。
 
+## 本机应用链接
+
+macOS 上点击指向标准 `.app` 包根目录的链接会弹出确认框。**仅确认后**才把包交给 macOS 打开，不绕过 Gatekeeper。符号链接别名、包内文件、嵌套应用或安装器不走这个启动入口；远程和浏览器预览同样不能用。只需要找到文件时，右键选择“在 Finder 中显示”，它不会启动程序。
+
 ## Verification limits / 验证边界
 
 English: Local Markdown file links are click-only and use the selected local session's CWD. HTML and SVG use the macOS HTTPS default browser without relocating the file; registered image/audio/movie types can use the system association without a new extension rule; non-executable Markdown follows its own file association, other source/text files use the text editor, and supported documents/folders use default handlers. Reveal in Finder is an explicit native action, not WebView navigation. Invalid or denied targets produce visible errors. Remote/preview paths are never guessed as local files. These APIs neither upload file contents nor grant arbitrary Pi/Python access. Native handler behavior still needs manual verification.
 
-离线测试使用合成文件、模拟 IPC 和命令参数检查，不启动默认关联应用；实际已安装 App 中的 Finder、编辑器、PDF 阅读器打开效果需要手动验证。
+离线测试使用合成文件、模拟 IPC 和命令参数检查，不启动默认关联应用；应用启动测试检查取消、已确认的原始参数、目标变化、来源变化及假应用包。实际已安装 App 中的 Finder、编辑器、PDF 阅读器打开效果需要手动验证。

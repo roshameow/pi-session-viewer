@@ -9,55 +9,82 @@ use std::process::Command;
 #[path = "local_media_type.rs"]
 mod media_type;
 
+#[cfg(target_os = "macos")]
+#[path = "local_app_launch.rs"]
+mod app_launch;
+
 #[tauri::command]
-pub async fn open_local_file(href: String, session_path: String) -> Result<String, String> {
-    local_file_action(href, session_path, LocalAction::Open).await
+pub async fn open_local_file(
+    app: tauri::AppHandle,
+    href: String,
+    session_path: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    let selection = remote::local_source_epoch();
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+    let action = tauri::async_runtime::spawn_blocking(move || {
+        with_local_target(&href, &session_path, |path| {
+            #[cfg(target_os = "macos")]
+            if app_launch::is_app_path(path) {
+                let epoch = selection.ok_or("Choose a local session before opening an app")?;
+                app_launch::check_source(epoch)?;
+                return Ok(OpenResult::ConfirmApp(
+                    app_launch::validate_bundle(path)?,
+                    epoch,
+                ));
+            }
+            open_target_with(path, default_browser, run_opener).map(OpenResult::Opened)
+        })
+    })
+    .await
+    .map_err(|e| format!("Local file action task failed: {e}"))??;
+    match action {
+        OpenResult::Opened(path) => Ok(path),
+        #[cfg(target_os = "macos")]
+        OpenResult::ConfirmApp(target, epoch) => {
+            app_launch::confirm_and_open(app, target, epoch).await
+        }
+    }
+}
+
+enum OpenResult {
+    Opened(String),
+    #[cfg(target_os = "macos")]
+    ConfirmApp(app_launch::AppTarget, u64),
 }
 
 #[tauri::command]
 pub async fn reveal_local_file(href: String, session_path: String) -> Result<String, String> {
-    local_file_action(href, session_path, LocalAction::Reveal).await
-}
-
-#[derive(Clone, Copy)]
-enum LocalAction {
-    Open,
-    Reveal,
-}
-
-async fn local_file_action(
-    href: String,
-    session_path: String,
-    action: LocalAction,
-) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        remote::with_current_source(|| {
-            with_local_source(remote::current_host().is_some(), || {
-                // Only a remote source is rejected here. Browser-preview/readiness
-                // gates belong to the frontend; neither API accepts a source flag.
-                let roots = [
-                    sessions::sessions_dir(),
-                    sessions::pi_agent_dir().join("agent-logs"),
-                ];
-                let home = std::env::var_os("HOME").map(PathBuf::from);
-                match action {
-                    LocalAction::Open => open_with(
-                        &href,
-                        &session_path,
-                        &roots,
-                        home.as_deref(),
-                        default_browser,
-                        run_opener,
-                    ),
-                    LocalAction::Reveal => {
-                        reveal_with(&href, &session_path, &roots, home.as_deref(), run_opener)
-                    }
-                }
-            })
+        with_local_target(&href, &session_path, |path| {
+            reveal_target_with(path, run_opener)
         })
     })
     .await
     .map_err(|e| format!("Local file action task failed: {e}"))?
+}
+
+fn with_local_target<T>(
+    href: &str,
+    session_path: &str,
+    action: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    remote::with_current_source(|| {
+        with_local_source(remote::current_host().is_some(), || {
+            let roots = [
+                sessions::sessions_dir(),
+                sessions::pi_agent_dir().join("agent-logs"),
+            ];
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            action(&session_target(
+                href,
+                session_path,
+                &roots,
+                home.as_deref(),
+            )?)
+        })
+    })
 }
 
 fn with_local_source<T>(
@@ -773,6 +800,7 @@ fn check_opener_output(output: std::process::Output) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn open_with(
     href: &str,
     session_path: &str,
@@ -781,7 +809,19 @@ fn open_with(
     browser: impl FnOnce() -> Result<PathBuf, String>,
     opener: impl FnOnce(Command) -> Result<(), String>,
 ) -> Result<String, String> {
-    let target = validate_target(&session_target(href, session_path, roots, home)?)?;
+    open_target_with(
+        &session_target(href, session_path, roots, home)?,
+        browser,
+        opener,
+    )
+}
+
+fn open_target_with(
+    path: &Path,
+    browser: impl FnOnce() -> Result<PathBuf, String>,
+    opener: impl FnOnce(Command) -> Result<(), String>,
+) -> Result<String, String> {
+    let target = validate_target(path)?;
     opener(opener_command(&target, browser)?)?;
     Ok(target
         .path
@@ -814,6 +854,7 @@ pub(super) fn reveal_command(path: &Path) -> Result<Command, String> {
     }
 }
 
+#[cfg(test)]
 fn reveal_with(
     href: &str,
     session_path: &str,
@@ -821,7 +862,14 @@ fn reveal_with(
     home: Option<&Path>,
     revealer: impl FnOnce(Command) -> Result<(), String>,
 ) -> Result<String, String> {
-    let (canonical, _) = canonical_target(&session_target(href, session_path, roots, home)?)?;
+    reveal_target_with(&session_target(href, session_path, roots, home)?, revealer)
+}
+
+fn reveal_target_with(
+    path: &Path,
+    revealer: impl FnOnce(Command) -> Result<(), String>,
+) -> Result<String, String> {
+    let (canonical, _) = canonical_target(path)?;
     // Select the validated real target, not a symlink alias elsewhere. Unlike
     // opening HTML, revealing has no relative-asset base to preserve. There is
     // intentionally no launch-type allowlist or browser lookup on this path.

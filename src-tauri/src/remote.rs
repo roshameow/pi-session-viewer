@@ -44,6 +44,13 @@ pub fn set_current_host(host: Option<String>) {
     source.host = host;
 }
 
+/// App launch approval cannot survive a source switch (even Local → remote → Local).
+#[cfg(target_os = "macos")]
+pub(crate) fn local_source_epoch() -> Option<u64> {
+    let source = source_state().lock().ok()?;
+    source.host.is_none().then_some(source.epoch)
+}
+
 pub fn begin_source_selection() -> u64 {
     let mut source = source_state().lock().unwrap();
     source.epoch = source.epoch.wrapping_add(1);
