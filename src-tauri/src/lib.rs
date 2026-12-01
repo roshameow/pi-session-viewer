@@ -7,6 +7,8 @@ mod local_links;
 mod web_links;
 mod remote;
 mod sessions;
+#[cfg(target_os = "macos")]
+mod terminal_launch;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -416,200 +418,20 @@ end tell"#
     }
 }
 
-/// Run a Terminal (or iTerm) window executing `cmd` via AppleScript (new window).
+/// Focus an already-attached client, or launch in a fresh tab/window.
 fn open_terminal_window(cmd: &str) -> Result<String, String> {
     #[cfg(not(target_os = "macos"))]
     {
         std::process::Command::new("sh").args(["-c", cmd]).spawn()
             .map_err(|e| format!("Failed to open terminal: {e}"))?;
-        return Ok("spawned".to_string());
+        Ok("spawned".to_string())
     }
     #[cfg(target_os = "macos")]
     {
-        let app = if std::path::Path::new("/Applications/iTerm.app/Contents/MacOS/iTerm2").is_file() {
-            "iTerm"
-        } else {
-            "Terminal"
-        };
-        let run = |script: &str| -> Result<(), String> {
-            let out = std::process::Command::new("osascript")
-                .arg("-e")
-                .arg(script)
-                .output()
-                .map_err(|e| format!("Failed to open terminal: {e}"))?;
-            if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-            }
-            Ok(())
-        };
-        let esc = apple_escape(cmd);
-        if app == "iTerm" {
-            let script = format!(
-                r#"tell application "iTerm2"
-  activate
-  if (count of windows) = 0 then create window with default profile
-  tell current window
-    create tab with default profile
-    tell current session to write text "{esc}"
-  end tell
-end tell"#
-            );
-            run(&script)?;
-            return Ok("opened in a new tab".to_string());
-        }
-        // If this is a local rmux attach and a Terminal tab is already attached
-        // to that rmux session, focus that tab instead of opening another one.
-        if let Some(rest) = cmd.strip_prefix("rmux attach -t ") {
-            let target = unquote_shell_single(rest.trim());
-            if !target.is_empty() {
-                if let Some(msg) = focus_existing_rmux_tab(&target) {
-                    return Ok(msg);
-                }
-            }
-        }
-        // Reuse an existing idle Terminal tab (or open the first window if none
-        // exists) in a single AppleScript call without sleeps or new windows.
-        let reuse_script = format!(
-            r#"tell application "Terminal"
-  if (count of windows) = 0 then
-    do script "{esc}"
-    activate
-    return "OPENED_NEW_WINDOW"
-  end if
-  if busy of selected tab of front window is false then
-    do script "{esc}" in selected tab of front window
-    activate
-    return "REUSED_FRONT_TAB"
-  end if
-  repeat with t in tabs of front window
-    if busy of t is false then
-      set selected of t to true
-      do script "{esc}" in t
-      activate
-      return "REUSED_FRONT_WINDOW_TAB"
-    end if
-  end repeat
-  repeat with w in windows
-    repeat with t in tabs of w
-      if busy of t is false then
-        set selected of t to true
-        set index of w to 1
-        do script "{esc}" in t
-        activate
-        return "REUSED_IDLE_WINDOW_TAB"
-      end if
-    end repeat
-  end repeat
-  return "ALL_BUSY"
-end tell"#
-        );
-        if let Ok(o) = std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(&reuse_script)
-            .output()
-        {
-            if o.status.success() {
-                match String::from_utf8_lossy(&o.stdout).trim() {
-                    "OPENED_NEW_WINDOW" => {
-                        return Ok("opened a new window (Terminal had no window to tab into)".to_string());
-                    }
-                    "REUSED_FRONT_TAB" | "REUSED_FRONT_WINDOW_TAB" | "REUSED_IDLE_WINDOW_TAB" => {
-                        return Ok("opened in an existing idle tab".to_string());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // Terminal.app: Cmd+T opens a new tab (handled by the app itself, so it
-        // is safe even when the front tab runs the pi TUI in raw mode); then the
-        // command runs in that fresh idle tab. Needs Accessibility for the
-        // keystroke; falls back to a plain new window when unavailable.
-        //
-        // IMPORTANT: activate + keystroke + do script must run as SEPARATE
-        // osascript invocations — in one script the keystroke lands before
-        // Terminal is frontmost and silently does nothing (observed: it fell
-        // back to a new window every time).
-        let run_term = |script: &str| -> Result<(), String> {
-            let out = std::process::Command::new("osascript")
-                .arg("-e")
-                .arg(script)
-                .output()
-                .map_err(|e| format!("osascript failed: {e}"))?;
-            if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-            }
-            Ok(())
-        };
-        let count_of = |expr: &str| -> u32 {
-            std::process::Command::new("osascript")
-                .arg("-e")
-                .arg(format!("tell application \"Terminal\" to return {expr}"))
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
-                .unwrap_or(0)
-        };
-        // The stable tab-open-helper binary posts Cmd+T (Terminal creates a
-        // fresh idle tab which becomes the front tab) and activates Terminal
-        // itself. Trust its success — re-verifying tab counts here raced and
-        // double-opened a window.
-        // runtime: <exe>/../Resources/resources/tab-open-helper; dev: source dir
-        let helper = std::env::current_exe()
-            .ok()
-            .and_then(|exe| {
-                exe.parent()
-                    .map(|p| p.join("../Resources/resources/tab-open-helper"))
-            })
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("resources")
-                    .join("tab-open-helper")
-            });
-        let run_after_tab = || -> Result<String, String> {
-            // tab-open-helper already waits 500ms after Cmd+T; allow a brief settle
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            run_term(&format!(r#"tell application "Terminal" to do script "{esc}" in front window"#))?;
-            Ok("opened in a new tab".to_string())
-        };
-        if helper.is_file() {
-            match std::process::Command::new(&helper).output() {
-                Ok(o) if o.status.success() => return run_after_tab(),
-                Ok(o) => {
-                    let why = format!(
-                        "{} {}",
-                        String::from_utf8_lossy(&o.stdout).trim(),
-                        String::from_utf8_lossy(&o.stderr).trim()
-                    )
-                    .trim()
-                    .to_string();
-                    // helper denied (e.g. 1002) -> plain new window, explain why
-                    run_term(&format!(r#"tell application "Terminal" to do script "{esc}""#))?;
-                    return Ok(format!(
-                        "opened a new window (tab failed: {why}) — enable Accessibility for pi-session-viewer (System Settings → Privacy & Security → Accessibility)"
-                    ));
-                }
-                Err(e) => {
-                    run_term(&format!(r#"tell application "Terminal" to do script "{esc}""#))?;
-                    return Ok(format!(
-                        "opened a new window (tab failed: helper error {e}) — enable Accessibility for pi-session-viewer"
-                    ));
-                }
-            }
-        }
-        // no helper bundled: fall back to in-process osascript keystroke
-        let _ = run_term(r#"tell application "Terminal" to activate"#);
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        let before = count_of("count of tabs of front window");
-        for _ in 0..2 {
-            let _ = run_term(r#"tell application "System Events" to keystroke "t" using command down"#);
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            if count_of("count of tabs of front window") > before {
-                return run_after_tab();
-            }
-        }
-        run_term(&format!(r#"tell application "Terminal" to do script "{esc}""#))?;
-        Ok("opened a new window (could not create a tab — enable Accessibility for pi-session-viewer)".to_string())
+        terminal_launch::open(cmd, || {
+            let target = unquote_shell_single(cmd.strip_prefix("rmux attach -t ")?.trim());
+            focus_existing_rmux_tab(&target)
+        })
     }
 }
 

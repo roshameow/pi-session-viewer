@@ -63,7 +63,7 @@ pi 会清理自己的 argv(只剩 `pi`),`ps -o command=` 永远看不到 `--sess
 
 ## macOS 标签页(Open TUI)
 
-Open TUI 通过 bundle 内的 `tab-open-helper` 发送 `Cmd+T`,在现有 Terminal 窗口**开标签页**(标签页是 Terminal 菜单快捷键,唯一不需要改 Terminal 的建标签方式),然后命令跑在新标签里 — 避免把命令打进 raw-mode pi 的 stdin。
+Attach / Open TUI 可以切回已经附着到目标会话的标签（只切焦点，不把命令写进去）。需要新启动时，Terminal.app 通过 bundle 内的 `tab-open-helper` 发送 `Cmd+T`。只有比对前后窗口与 TTY、确认出现唯一新标签后，才按窗口 ID 和 TTY 向该标签发送命令；不复用普通空闲标签，也不以当前选中的标签作为目标。无法确认新标签时，改用专门的新窗口。iTerm 则直接使用新建标签或窗口返回的 session。
 
 **授权与更新**：macOS TCC 不只是检查二进制 hash。主 app 使用同一证书、同一 identifier 和稳定 designated requirement 签名时，可在重建后保持身份；ad-hoc 主 app 的要求包含随构建变化的 CDHash，可能导致旧授权失效。当前 `tab-open-helper` 自身为 ad-hoc 签名，因此保持它的字节、路径和签名不变；但 helper 不变并不能保证主 app 的授权归属不变。系统升级、手动撤权等仍可能要求重新授权。
 
