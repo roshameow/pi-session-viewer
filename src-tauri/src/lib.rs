@@ -100,7 +100,7 @@ async fn session_entry_body(
 async fn list_config() -> Result<config::ConfigView, String> {
     spawn_blocking(|| remote::with_current_source(config::list_config))
         .await
-        .map_err(|e| format!("list_config task failed: {e}"))
+        .map_err(|e| format!("list_config task failed: {e}"))?
 }
 
 /// Explicit read-only skill text; no opener, command execution or model send.
@@ -390,12 +390,18 @@ fn focus_existing_rmux_tab(target: &str) -> Option<String> {
             .env("PATH", sessions::full_path())
             .status();
     }
-    let esc_tty = apple_escape(&tty);
+    focus_terminal_ttys(&[tty])
+}
+
+#[cfg(target_os = "macos")]
+fn focus_terminal_ttys(ttys: &[String]) -> Option<String> {
+    if ttys.is_empty() { return None; }
+    let ttys = ttys.iter().map(|tty| format!("\"{}\"", apple_escape(tty))).collect::<Vec<_>>().join(", ");
     let script = format!(
         r#"tell application "Terminal"
   repeat with w in windows
     repeat with t in tabs of w
-      if tty of t is "{esc_tty}" then
+      if {{{ttys}}} contains (tty of t) then
         set selected of t to true
         set index of w to 1
         activate
@@ -406,16 +412,33 @@ fn focus_existing_rmux_tab(target: &str) -> Option<String> {
   return "NOT_FOUND"
 end tell"#
     );
-    let res = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(&script)
-        .output()
-        .ok()?;
-    if res.status.success() && String::from_utf8_lossy(&res.stdout).trim() == "FOCUSED" {
-        Some("focused existing attached Terminal tab".to_string())
-    } else {
-        None
+    let res = std::process::Command::new("osascript").arg("-e").arg(script).output().ok()?;
+    (res.status.success() && String::from_utf8_lossy(&res.stdout).trim() == "FOCUSED")
+        .then(|| "focused existing attached Terminal tab".to_string())
+}
+
+fn open_remote_terminal(host: &str, cwd: &str, target: &str) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        // Remote tmux/rmux client TTYs are /dev/pts on the SSH host, not
+        // Terminal.app tab identities. Use the local SSH client's TTY instead.
+        if let Ok(out) = std::process::Command::new("/bin/ps")
+            .args(["-ww", "-axo", "tty=,args="]).output()
+        {
+            if out.status.success() {
+                let ttys = remote::remote_attach_ttys(&String::from_utf8_lossy(&out.stdout), host, cwd, target);
+                if let Some(msg) = focus_terminal_ttys(&ttys) {
+                    // An attach only selects the initial window; the user may
+                    // have since switched windows in this client.
+                    if target.contains(':') {
+                        remote::ssh_run(host, &format!("rmux select-window -t {}", shell_quote(target)))?;
+                    }
+                    return Ok(msg);
+                }
+            }
+        }
     }
+    open_terminal_window(&remote::remote_attach_cmd(host, cwd, target))
 }
 
 /// Focus an already-attached client, or launch in a fresh tab/window.
@@ -766,8 +789,7 @@ fn open_in_terminal_sync(session_path: &str) -> Result<String, String> {
             Some(s) => s,
             None => start_remote_pi(&host, &cwd, session_path)?,
         };
-        let cmd = remote::remote_attach_cmd(&host, &cwd, &sess);
-        return open_terminal_window(&cmd);
+        return open_remote_terminal(&host, &cwd, &sess);
     }
     // already alive in an rmux pane (incl. pim sessions with short names)?
     // attach to that pane's session — never spawn a second pi.
@@ -859,8 +881,7 @@ fn attach_session_sync(session_path: &str) -> Result<String, String> {
             }
         }
         .ok_or("session is not running in an rmux window on this host")?;
-        let cmd = remote::remote_attach_cmd(&host, &cwd, &sess);
-        let msg = open_terminal_window(&cmd)?;
+        let msg = open_remote_terminal(&host, &cwd, &sess)?;
         return Ok(format!("attached to {sess} on {host} ({msg})"));
     }
     let id = if is_agy {

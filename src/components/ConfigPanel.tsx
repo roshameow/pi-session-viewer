@@ -286,7 +286,7 @@ export function ConfigPanel({ ready = true, validate = alwaysValid }: {
             onBack={() => { if (active.current === detail.selection) back(); }}
             onRetry={() => { if (detail.error) void readSkill(detail.selection); }} />
         ) : <>
-          <h2 className="config-title">⚙️ Config</h2>
+          <h2 className="config-title">⚙️ Config{cfg?.host ? ` · ${cfg.host}` : ""}</h2>
           {error && <div className="cfg-skill-error" role="alert">
             <span>Could not load Config: {error}</span>
             <button type="button" className="cfg-small-btn" onClick={() => void loadConfig()}>Retry</button>
@@ -294,8 +294,10 @@ export function ConfigPanel({ ready = true, validate = alwaysValid }: {
           {!cfg && !error && <div className="empty" role="status">Loading…</div>}
           {cfg && (
             <>
+              {cfg.host && <div className="cfg-card-meta dim">Read-only SSH inventory · remote home + projects found in session history. No remote configuration files are copied.</div>}
+              {cfg.notes?.map(note => <div className="cfg-card-meta dim" key={note}>{note}</div>)}
               <CollapseGroup title="MCP Servers" count={cfg.mcp.length} accent="var(--cyan)">
-                <div className="cfg-card-meta dim">Configuration inventory, not connection status. Trusted project .pi/mcp.json entries replace global names; legacy .mcp.json is adapter-only. Extensions may replace built-in MCP or add session-only servers.</div>
+                <div className="cfg-card-meta dim">Configuration inventory, not connection status. Trusted project .pi/mcp.json entries replace global names; legacy .mcp.json is adapter-only. Extensions may replace built-in MCP or add session-only servers. {cfg.host && "Remote endpoints, commands, arguments and environment are hidden."}</div>
                 {cfg.mcp.length === 0 && <div className="empty">No MCP servers configured</div>}
                 {cfg.mcp.map((s) => (
                   <McpCard key={`${s.configPath ?? s.source}:${s.name}`} s={s} />
@@ -305,12 +307,12 @@ export function ConfigPanel({ ready = true, validate = alwaysValid }: {
               <CollapseGroup title="Agents" count={cfg.agents.length} accent="var(--purple)">
                 {cfg.agents.length === 0 && <div className="empty">No agents configured</div>}
                 {cfg.agents.map((a) => (
-                  <AgentCard key={a.name} a={a} />
+                  <AgentCard key={`${a.source}:${a.name}:${a.file}`} a={a} />
                 ))}
               </CollapseGroup>
 
               <CollapseGroup title="Skills" count={cfg.skills.length} accent="var(--yellow)">
-                <div className="cfg-card-meta dim">{skillInventoryNotice}</div>
+                <div className="cfg-card-meta dim">{skillInventoryNotice} 包含可发现的插件 Skills；不执行插件代码。</div>
                 {cfg.skills.length === 0 && <div className="empty">No skills found</div>}
                 {cfg.skills.map((s) => (
                   <SkillCard key={s.file} s={s} onOpen={() => openSkill(s)} disabled={!s.file}

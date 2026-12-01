@@ -21,7 +21,8 @@
     "install:mac": "bash scripts/install-macos-signed.sh",
     "update:mac": "npm run build:mac && npm run install:mac",
     "test:detail": "node scripts/test-bounded-detail-app.mjs && node scripts/test-bounded-detail-thread.mjs",
-    "test:config-skills": "node scripts/test-config-skills.mjs"
+    "test:config-skills": "node scripts/test-config-skills.mjs",
+    "test:remote-config": "python3 -B scripts/test-remote-config.py"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

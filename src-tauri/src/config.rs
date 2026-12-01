@@ -2,7 +2,7 @@
 //! (global ~/.pi/agent/agents + per-project .pi/agents) and skills
 //! (global + per-project SKILL.md).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +10,7 @@ use std::io::{BufRead, Read};
 
 use crate::sessions::{pi_agent_dir, sessions_dir};
 
-#[derive(Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServer {
     pub name: String,
@@ -29,7 +29,7 @@ pub struct McpServer {
     pub direct_tools: Option<Value>, // adapter supports bool / tool lists
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInfo {
     pub name: String,
@@ -39,7 +39,7 @@ pub struct AgentInfo {
     pub source: String, // "global" or a project path
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillInfo {
     pub file: String, // discovered display path; also the exact document lookup key
@@ -48,19 +48,23 @@ pub struct SkillInfo {
     pub source: String, // "global" or a project path
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillDocument {
     pub file: String,
     pub content: String,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigView {
     pub mcp: Vec<McpServer>,
     pub agents: Vec<AgentInfo>,
     pub skills: Vec<SkillInfo>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 fn parse_frontmatter(text: &str) -> std::collections::HashMap<String, String> {
@@ -545,20 +549,85 @@ fn read_discovered_skill(file: &str, entries: &[SkillEntry]) -> Result<SkillDocu
     })
 }
 
+const CONFIG_PROBE: &str = include_str!("remote_config.py");
+
+fn parse_probe<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
+    let payload: Value = serde_json::from_str(text).map_err(|_| "Configuration inventory returned invalid data")?;
+    if payload.get("error").is_some() {
+        return Err("Configuration resource is unavailable, outside the inventory, or exceeds the size limit".into());
+    }
+    serde_json::from_value(payload).map_err(|_| "Configuration inventory returned unexpected fields".into())
+}
+
+fn remote_config_probe<T: serde::de::DeserializeOwned>(host: &str, args: &[&str]) -> Result<T, String> {
+    let cmd = format!("python3 -I -B -c {} {}", crate::shell_quote(CONFIG_PROBE),
+        args.iter().map(|a| crate::shell_quote(a)).collect::<Vec<_>>().join(" "));
+    let text = crate::remote::ssh_run(host, &cmd).map_err(|_| {
+        "Could not query remote Config. Check SSH and Python 3 on the selected host.".to_string()
+    })?;
+    parse_probe(&text)
+}
+
+fn local_package_probe<T: serde::de::DeserializeOwned>(args: &[&str]) -> Result<T, String> {
+    let out = crate::remote::run_command_bounded("python3", &[
+        "-I".to_string(), "-B".to_string(), "-c".to_string(), CONFIG_PROBE.to_string(),
+        "local-managed".to_string(), pi_agent_dir().to_string_lossy().into_owned(),
+        sessions_dir().to_string_lossy().into_owned(),
+    ].into_iter().chain(args.iter().map(ToString::to_string)).collect::<Vec<_>>(), std::time::Duration::from_secs(12))?;
+    parse_probe(&out)
+}
+
+fn read_probed_skill(key: &str, display: &str, probe: impl FnOnce(&str) -> Result<SkillDocument, String>) -> Result<SkillDocument, String> {
+    if !Path::new(key).is_absolute() || key.len() > 8192 || key.chars().any(char::is_control) {
+        return Err("Invalid configuration skill reference".into());
+    }
+    let mut doc = probe(key)?;
+    if doc.file != key || doc.content.len() > MAX_SKILL_BYTES as usize {
+        return Err("Configuration skill response did not match the requested document".into());
+    }
+    doc.file = display.to_string();
+    Ok(doc)
+}
+
 pub fn read_config_skill(file: &str) -> Result<SkillDocument, String> {
     validate_skill_key(file)?;
-    read_discovered_skill(file, &current_skill_paths())
-}
-
-pub fn list_config() -> ConfigView {
-    ConfigView {
-        mcp: read_mcp(),
-        agents: read_agents(),
-        skills: read_skills(),
+    if let Some(host) = crate::remote::current_host() {
+        let prefix = format!("ssh://{host}");
+        let key = file.strip_prefix(&prefix).filter(|s| s.starts_with('/'))
+            .ok_or("Skill belongs to a different source")?;
+        return read_probed_skill(key, file, |key| remote_config_probe(&host, &["skill", key]));
     }
+    if file.starts_with("ssh://") {
+        return Err("Skill belongs to a different source".into());
+    }
+    let entries = current_skill_paths();
+    if entries.iter().any(|entry| entry.file.to_string_lossy() == file) {
+        return read_discovered_skill(file, &entries);
+    }
+    read_probed_skill(file, file, |key| local_package_probe(&["skill", key]))
 }
 
-
+pub fn list_config() -> Result<ConfigView, String> {
+    if let Some(host) = crate::remote::current_host() {
+        let mut cfg: ConfigView = remote_config_probe(&host, &["list"])?;
+        let prefix = format!("ssh://{host}");
+        cfg.skills.retain(|s| Path::new(&s.file).is_absolute());
+        for skill in &mut cfg.skills { skill.file.insert_str(0, &prefix); }
+        cfg.host = Some(host);
+        return Ok(cfg);
+    }
+    let mut skills = read_skills();
+    let mut notes = vec![];
+    match local_package_probe::<Vec<SkillInfo>>(&["list"]) {
+        Ok(found) => {
+            let mut files: BTreeSet<_> = skills.iter().map(|s| s.file.clone()).collect();
+            skills.extend(found.into_iter().filter(|s| files.insert(s.file.clone())));
+            skills.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.name.cmp(&b.name)));
+        }
+        Err(_) => notes.push("Package and settings skill scan unavailable; showing standard local skill directories.".into()),
+    }
+    Ok(ConfigView { mcp: read_mcp(), agents: read_agents(), skills, host: None, notes })
+}
 
 #[cfg(test)]
 mod adaptation_tests {

@@ -205,6 +205,8 @@ export interface ConfigView {
   mcp: McpServer[];
   agents: AgentInfo[];
   skills: SkillInfo[];
+  host?: string | null;
+  notes?: string[];
 }
 
 // --- pi `--mode json` wire events (subset we render) ---
