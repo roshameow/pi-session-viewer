@@ -2,7 +2,7 @@
 //! transcript parsing, shell command, model send, or automatic opener launch.
 //! Source is captured once for the entire operation, like other source-aware commands.
 
-use crate::{remote, sessions};
+use crate::{agy, remote, sessions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -77,12 +77,10 @@ fn with_local_target<T>(
                 sessions::pi_agent_dir().join("agent-logs"),
             ];
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            action(&session_target(
-                href,
-                session_path,
-                &roots,
-                home.as_deref(),
-            )?)
+            let agy_home = agy::agy_dir();
+            let target =
+                local_session_target(href, session_path, &roots, home.as_deref(), &agy_home)?;
+            action(&target)
         })
     })
 }
@@ -295,7 +293,7 @@ fn file_url_path(href: &str) -> Result<(String, String), String> {
     Ok((path, without_location))
 }
 
-fn absolute_path(value: &str, cwd: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
+fn absolute_path(value: &str, cwd: Option<&Path>, home: Option<&Path>) -> Result<PathBuf, String> {
     clean_text(value)?;
     reject_nonlocal(value)?;
     let path = if let Some(rest) = value.strip_prefix("~/") {
@@ -309,7 +307,8 @@ fn absolute_path(value: &str, cwd: &Path, home: Option<&Path>) -> Result<PathBuf
         if path.is_absolute() {
             path.to_path_buf()
         } else {
-            cwd.join(path)
+            cwd.ok_or("AGY conversation has no indexed local workspace for this relative link")?
+                .join(path)
         }
     };
     Ok(path)
@@ -323,7 +322,7 @@ fn existing(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn resolve_target(href: &str, cwd: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
+fn resolve_target(href: &str, cwd: Option<&Path>, home: Option<&Path>) -> Result<PathBuf, String> {
     clean_text(href)?;
     if scheme(href).is_some_and(|s| s.eq_ignore_ascii_case("file")) {
         let (path, without_location) = file_url_path(href)?;
@@ -348,7 +347,7 @@ fn resolve_target(href: &str, cwd: &Path, home: Option<&Path>) -> Result<PathBuf
     // Compatibility fallback only after all decoded candidates are absent.
     // A decoded denied target/dangling link is selected above and must error
     // during validation; it can NEVER fall back to another raw-percent file.
-    if href.contains('%') {
+    if href.contains('%') && (cwd.is_some() || href.starts_with(['/', '~'])) {
         let raw = absolute_path(href, cwd, home)?;
         if existing(&raw)? {
             return Ok(raw);
@@ -837,7 +836,33 @@ fn session_target(
     home: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let cwd = session_cwd(session_path, roots)?;
-    resolve_target(href, &cwd, home)
+    resolve_target(href, Some(&cwd), home)
+}
+
+fn local_session_target(
+    href: &str,
+    session_path: &str,
+    pi_roots: &[PathBuf],
+    home: Option<&Path>,
+    agy_home: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(id) = agy::validate_link_transcript(session_path, agy_home)? {
+        // The transcript is not a Pi JSONL and has no Pi cwd header. The AGY
+        // workspace index is consulted only for relative destinations.
+        let cwd = if scheme(href).is_some_and(|s| s.eq_ignore_ascii_case("file")) {
+            None
+        } else {
+            let decoded = percent_decode(href)?;
+            if Path::new(&decoded).is_absolute() || decoded.starts_with('~') {
+                None
+            } else {
+                agy::lookup_workspace_cwd_in(&agy_home.join("conversation_summaries.db"), &id)
+                    .map(PathBuf::from)
+            }
+        };
+        return resolve_target(href, cwd.as_deref(), home);
+    }
+    session_target(href, session_path, pi_roots, home)
 }
 
 pub(super) fn reveal_command(path: &Path) -> Result<Command, String> {
@@ -1184,6 +1209,145 @@ mod local_links_tests {
             )
             .is_err());
         }
+    }
+
+    const AGY_ID: &str = "ab123456-1234-4321-9876-1234567890ab";
+
+    fn agy_transcript(f: &Fixture) -> (PathBuf, PathBuf) {
+        let root = f.root.join("custom-engine-home");
+        let transcript = root
+            .join("brain")
+            .join(AGY_ID)
+            .join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        // Neither an AGY transcript body nor a Pi header is used for routing.
+        std::fs::write(&transcript, "not a pi header\n").unwrap();
+        (root, transcript)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn agy_absolute_file_uri_uses_same_markdown_and_finder_actions_without_workspace() {
+        let f = Fixture::new();
+        let (root, transcript) = agy_transcript(&f);
+        let file = f.file("CURRENT_GOAL.md").canonicalize().unwrap();
+        let href = tauri::Url::from_file_path(&file).unwrap();
+        let target = local_session_target(
+            href.as_str(),
+            transcript.to_str().unwrap(),
+            &f.roots,
+            None,
+            &root,
+        )
+        .unwrap();
+        let expect_command = |command: Command, options: &[&str]| {
+            assert_eq!(command.get_program(), "/usr/bin/open");
+            let expected: Vec<_> = options
+                .iter()
+                .map(std::ffi::OsStr::new)
+                .chain([file.as_os_str()])
+                .collect();
+            assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+            Ok(())
+        };
+        open_target_with(
+            &target,
+            || panic!("ordinary Markdown uses its association"),
+            |cmd| expect_command(cmd, &["--"]),
+        )
+        .unwrap();
+        reveal_target_with(&target, |cmd| expect_command(cmd, &["-R", "--"])).unwrap();
+        assert_eq!(
+            local_session_target(
+                "~/CURRENT_GOAL.md",
+                transcript.to_str().unwrap(),
+                &f.roots,
+                Some(&f.cwd),
+                &root
+            )
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+            file
+        );
+        let err = local_session_target(
+            "CURRENT_GOAL.md",
+            transcript.to_str().unwrap(),
+            &f.roots,
+            Some(&f.cwd),
+            &root,
+        )
+        .unwrap_err();
+        assert!(err.contains("no indexed local workspace"));
+    }
+
+    #[test]
+    fn agy_relative_file_uses_indexed_workspace_not_transcript_or_home() {
+        let f = Fixture::new();
+        let (root, transcript) = agy_transcript(&f);
+        let target = f.file("CURRENT_GOAL.md");
+        let url = tauri::Url::from_directory_path(&f.cwd).unwrap();
+        let uris = serde_json::json!([url.as_str()])
+            .to_string()
+            .replace('\'', "''");
+        let result = Command::new("sqlite3")
+            .arg(root.join("conversation_summaries.db"))
+            .arg(format!(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT); \
+                INSERT INTO conversation_summaries VALUES ('{AGY_ID}', '{uris}');"
+            ))
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert_eq!(
+            local_session_target(
+                "./CURRENT_GOAL.md#L12",
+                transcript.to_str().unwrap(),
+                &f.roots,
+                Some(&root),
+                &root
+            )
+            .unwrap(),
+            target
+        );
+    }
+
+    #[test]
+    fn agy_root_does_not_authorize_arbitrary_paths_or_symlink_transcripts() {
+        let f = Fixture::new();
+        let (root, transcript) = agy_transcript(&f);
+        let path = transcript.to_str().unwrap();
+        let href = "file:///target.md";
+        for invalid in [
+            path.replace("/logs/", "/logs/../logs/"),
+            path.replace(AGY_ID, "not-an-agy-id"),
+            path.replace("transcript.jsonl", "different.jsonl"),
+            path.replace("/brain/", "/different-root/brain/"),
+        ] {
+            assert!(local_session_target(href, &invalid, &f.roots, None, &root).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&transcript).unwrap();
+            std::os::unix::fs::symlink(&f.session, &transcript).unwrap();
+            assert!(local_session_target(href, path, &f.roots, None, &root).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only check of an explicitly supplied local session and file link"]
+    fn live_local_session_link_resolution() {
+        let session_path = std::env::var("PI_VIEWER_CHECK_SESSION").unwrap();
+        let href = std::env::var("PI_VIEWER_CHECK_HREF").unwrap();
+        let expected = PathBuf::from(std::env::var_os("PI_VIEWER_CHECK_TARGET").unwrap())
+            .canonicalize()
+            .unwrap();
+        let resolved = with_local_target(&href, &session_path, |target| {
+            open_target_with(target, || panic!("expected system association"), |_| Ok(()))?;
+            reveal_target_with(target, |_| Ok(()))
+        })
+        .unwrap();
+        assert_eq!(Path::new(&resolved), expected);
     }
 
     #[test]

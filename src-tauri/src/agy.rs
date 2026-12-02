@@ -103,29 +103,37 @@ pub fn conversation_id_from_path(path: &str) -> Option<String> {
 }
 
 pub fn extract_workspace_path(uris_json: &str) -> Option<String> {
-    let trimmed = uris_json.trim();
-    if trimmed.is_empty() || trimmed == "[]" {
-        return None;
-    }
-    let list: Vec<String> = serde_json::from_str(trimmed).ok()?;
-    for uri in list {
-        if let Some(stripped) = uri.strip_prefix("file://") {
-            let clean = stripped.trim_end_matches('/');
-            if !clean.is_empty() {
-                return Some(clean.to_string());
-            }
-        } else if uri.starts_with('/') {
-            let clean = uri.trim_end_matches('/');
-            if !clean.is_empty() {
-                return Some(clean.to_string());
-            }
+    let list: Vec<String> = serde_json::from_str(uris_json).ok()?;
+    list.iter().find_map(|uri| {
+        if uri.chars().any(char::is_control) {
+            return None;
         }
-    }
-    None
+        let path = if uri.starts_with("file://") {
+            let url = tauri::Url::parse(uri).ok()?;
+            if url.query().is_some() || url.fragment().is_some()
+                || url.host_str().is_some_and(|host| host != "localhost")
+            {
+                return None;
+            }
+            url.to_file_path().ok()?.into_os_string().into_string().ok()?
+        } else {
+            uri.clone()
+        };
+        if !path.starts_with('/') || path.starts_with("//") || path.contains('\\')
+            || path.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let trimmed = path.trim_end_matches('/');
+        Some(if trimmed.is_empty() { "/".to_owned() } else { trimmed.to_owned() })
+    })
 }
 
 pub fn lookup_workspace_cwd(conv_id: &str) -> Option<String> {
-    let db = db_path();
+    lookup_workspace_cwd_in(&db_path(), conv_id)
+}
+
+pub(crate) fn lookup_workspace_cwd_in(db: &Path, conv_id: &str) -> Option<String> {
     if !db.is_file() {
         return None;
     }
@@ -134,8 +142,8 @@ pub fn lookup_workspace_cwd(conv_id: &str) -> Option<String> {
         conv_id.replace('\'', "''")
     );
     let out = Command::new("sqlite3")
-        .arg("-json")
-        .arg(&db)
+        .args(["-readonly", "-json"])
+        .arg(db)
         .arg(query)
         .output()
         .ok()?;
@@ -258,6 +266,34 @@ fn transcript_path(root: &Path, conversation_id: &str) -> PathBuf {
         .join(".system_generated")
         .join("logs")
         .join("transcript.jsonl")
+}
+
+/// Recognize only this engine's actual transcript location. Unlike the
+/// display heuristic, a ".gemini" path component is not proof of membership.
+pub(crate) fn validate_link_transcript(path: &str, root: &Path) -> Result<Option<String>, String> {
+    let input = Path::new(path);
+    if !root.is_absolute() || !input.starts_with(root.join("brain")) {
+        return Ok(None);
+    }
+    let invalid = "Session path is not a local AGY transcript";
+    if path.chars().any(char::is_control) || path.split('/').any(|p| p == "." || p == "..") {
+        return Err(invalid.into());
+    }
+    let id = input.strip_prefix(root.join("brain")).ok()
+        .and_then(|suffix| suffix.components().next())
+        .and_then(|part| part.as_os_str().to_str()).ok_or(invalid)?;
+    let valid_id = id.len() == 36 && id.bytes().enumerate().all(|(i, byte)| {
+        if [8, 13, 18, 23].contains(&i) { byte == b'-' } else { byte.is_ascii_hexdigit() }
+    });
+    if !valid_id || input != transcript_path(root, id) {
+        return Err(invalid.into());
+    }
+    let canonical = input.canonicalize().map_err(|_| "Local AGY transcript not found")?;
+    let root = root.canonicalize().map_err(|_| "Local AGY root not found")?;
+    if canonical != transcript_path(&root, id) || !canonical.is_file() {
+        return Err(invalid.into());
+    }
+    Ok(Some(id.to_owned()))
 }
 
 // These builders only use supplied summaries/root/runtime and transcript metadata.
@@ -936,6 +972,10 @@ mod tests {
             Some("/tmp/other".to_string())
         );
 
+        assert_eq!(
+            extract_workspace_path(r#"["file://remote/tmp/ignore", "file://localhost/tmp/%E4%B8%AD%20%2520/"]"#),
+            Some("/tmp/中 %20".to_string())
+        );
         assert_eq!(extract_workspace_path("[]"), None);
         assert_eq!(extract_workspace_path(""), None);
     }

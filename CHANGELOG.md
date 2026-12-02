@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Enable local file opening and Finder reveal for AGY transcripts. Validate the transcript in the configured AGY root and resolve relative links using the indexed workspace, then use the same opener as Pi.
 - Make macOS Attach/Open TUI open a fresh tab like ⌘T in the existing window. Verify the visible tab group and address only the new TTY, including when macOS gives the tab its own AppleScript window ID. Never reuse an existing shell or fall back to a separate window.
 - Open direct local macOS application bundles only after an explicit native confirmation that shows the real path. Keep generic document opening, installers, bundle internals, and remote links out of the launch route.
 - When returning to a recently visited project, show its sidebar rows immediately while revalidating in the background. Keep snapshots bounded and scoped to the current source; never authorize sidebar actions from a cached-only row.
