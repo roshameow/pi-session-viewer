@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Stop Attach/Open TUI from writing commands into existing Terminal tabs. Focus an already-attached client without writing to it, otherwise target a verified new tab by TTY, or open a dedicated new window.
+- Make macOS Attach/Open TUI open a fresh tab like ⌘T in the existing window. Verify the visible tab group and address only the new TTY, including when macOS gives the tab its own AppleScript window ID. Never reuse an existing shell or fall back to a separate window.
 - Open direct local macOS application bundles only after an explicit native confirmation that shows the real path. Keep generic document opening, installers, bundle internals, and remote links out of the launch route.
 - When returning to a recently visited project, show its sidebar rows immediately while revalidating in the background. Keep snapshots bounded and scoped to the current source; never authorize sidebar actions from a cached-only row.
 - Speed up Pi main-session inventory by reading mirror headers first and parsing legacy worker prompts only when selected rows need them for lineage. Preserve explicit parent precedence and legacy cross-project matches.

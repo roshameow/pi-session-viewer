@@ -395,30 +395,6 @@ pub fn remote_attach_cmd(host: &str, cwd: &str, target: &str) -> String {
     format!("{ATTACH_SSH} {} {}", shell_quote(host), shell_quote(&remote_attach_inner(cwd, target)))
 }
 
-/// Identify local terminal devices holding a live SSH attach for this host and
-/// window. `ps` sees SSH's remote command as one unquoted argument, not the
-/// outer-shell escaping in `remote_attach_cmd`. Accept a plain session attach
-/// as well (e.g. opening an SSH link from chat), but never a different window.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn remote_attach_ttys(ps: &str, host: &str, cwd: &str, target: &str) -> Vec<String> {
-    if validate_host(host).is_err() || target.is_empty() {
-        return Vec::new();
-    }
-    let session = target.split(':').next().unwrap_or(target);
-    let matches = [remote_attach_inner(cwd, target), remote_attach_inner(cwd, session)];
-    let expected_prefix = format!("{} {host} ", ATTACH_SSH.strip_prefix("ssh ").unwrap());
-    ps.lines().filter_map(|line| {
-        let (tty, rest) = line.trim_start().split_once(char::is_whitespace)?;
-        let tty = tty.strip_prefix("/dev/").unwrap_or(tty);
-        let suffix = tty.strip_prefix("ttys")?;
-        if suffix.is_empty() || !suffix.bytes().all(|c| c.is_ascii_digit()) { return None; }
-        let (exe, args) = rest.trim_start().split_once(char::is_whitespace)?;
-        if !matches!(exe, "ssh" | "/usr/bin/ssh") { return None; }
-        let remote_command = args.strip_prefix(&expected_prefix)?;
-        matches.iter().any(|s| s == remote_command).then(|| format!("/dev/{tty}"))
-    }).collect()
-}
-
 fn shell_quote(s: &str) -> String {
     if s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:@".contains(c)) {
         s.to_string()

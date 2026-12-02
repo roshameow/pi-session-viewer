@@ -63,7 +63,7 @@ pi 会清理自己的 argv(只剩 `pi`),`ps -o command=` 永远看不到 `--sess
 
 ## macOS 标签页(Open TUI)
 
-Attach / Open TUI 可以切回已经附着到目标会话的标签（只切焦点，不把命令写进去）。需要新启动时，Terminal.app 通过 bundle 内的 `tab-open-helper` 发送 `Cmd+T`。只有比对前后窗口与 TTY、确认出现唯一新标签后，才按窗口 ID 和 TTY 向该标签发送命令；不复用普通空闲标签，也不以当前选中的标签作为目标。无法确认新标签时，改用专门的新窗口。iTerm 则直接使用新建标签或窗口返回的 session。
+Attach / Open TUI 的行为和在现有终端窗口按 **⌘T** 一样：每次新建一个标签，不切回旧的附着标签，也不向旧终端写命令。Terminal.app 使用原有的 `tab-open-helper` 发送快捷键；通过辅助功能验证可见窗口数量不变、原窗口多一个标签，再用新标签的 TTY 精确定位。不能只比较 AppleScript 窗口 ID：macOS 原生标签可能各自有独立的逻辑窗口 ID。iTerm 使用新建标签返回的 session。
 
 **授权与更新**：macOS TCC 不只是检查二进制 hash。主 app 使用同一证书、同一 identifier 和稳定 designated requirement 签名时，可在重建后保持身份；ad-hoc 主 app 的要求包含随构建变化的 CDHash，可能导致旧授权失效。当前 `tab-open-helper` 自身为 ad-hoc 签名，因此保持它的字节、路径和签名不变；但 helper 不变并不能保证主 app 的授权归属不变。系统升级、手动撤权等仍可能要求重新授权。
 
@@ -79,7 +79,9 @@ Helper 添加方式:
    `/Applications/pi-session-viewer.app/Contents/Resources/resources/tab-open-helper`
 3. 打开开关,重启 app
 
-> 没授权时回退为开新窗口,并在界面提示原因(如 `osascript is not allowed to send keystrokes (1002)`)。
+> 没有已打开的终端窗口、缺少权限或无法验证新标签时，显示错误，不自动开新窗口，也不运行会话命令。Terminal 的可见标签验证需要辅助功能及向 Terminal / System Events 发送 Apple Events 的权限。
+
+`cargo test --manifest-path src-tauri/Cargo.toml terminal_launch_tests` 模拟新标签、误开窗口、超时和目标变化。macOS 下可用 `cargo test --manifest-path src-tauri/Cargo.toml live_open_creates_one_native_tab -- --ignored` 显式运行一次原生测试：会在当前 Terminal 窗口新增一个测试标签，只在该标签运行 `/usr/bin/tty`。
 
 ## 代码签名
 

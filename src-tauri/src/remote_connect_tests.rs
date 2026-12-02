@@ -320,26 +320,3 @@ fn stage_transfer_preserves_original_messages_and_does_not_overwrite() {
     assert!(stage_transcript(&src, &out, "/other").is_err());
     assert_eq!(std::fs::read_to_string(&src).unwrap(), original);
 }
-
-#[test]
-fn remote_terminal_reuse_finds_only_live_matching_ssh_ttys() {
-    let host = "wsl-fixture";
-    let cwd = "/home/fixture/it's here";
-    let session = "pi-project";
-    let target = "pi-project:work";
-    let row = |tty: &str, executable: &str, h: &str, dir: &str, t: &str| {
-        format!("{tty}  {executable} {} {h} {}\n", &ATTACH_SSH[4..], remote_attach_inner(dir, t))
-    };
-    let ps = format!("{}{}{}{}{}{}{}{}",
-        row("ttys004", "ssh", host, cwd, target),
-        row("ttys005", "/usr/bin/ssh", host, cwd, session),
-        row("ttys006", "ssh", "mini-fixture", cwd, target),
-        row("ttys007", "ssh", "wsl-fixture-extra", cwd, target),
-        row("ttys008", "ssh", host, cwd, "pi-project:work2"),
-        row("ttys009", "bash", host, cwd, target),
-        row("ttys010", "ssh", host, "/other", target),
-        row("??", "ssh", host, cwd, target),
-    );
-    assert_eq!(remote_attach_ttys(&ps, host, cwd, target), ["/dev/ttys004", "/dev/ttys005"]);
-    assert!(remote_attach_ttys(&ps, "-invalid", cwd, target).is_empty());
-}
