@@ -3,15 +3,15 @@
 //! Session files live in `~/.pi/agent/sessions/--<cwd-encoded>--/<ts>_<uuid>.jsonl`
 //! (format documented in pi's docs/session-format.md). Subagent mirror files from
 //! the pi-subagent-durable extension live in the same dir, named
-//! `<ts>_subagent-task-<taskId>.jsonl`. Their header `id` IS the parent session's
-//! uuid, which gives us exact parent->subagent linkage for free.
+//! `<ts>_subagent-task-<taskId>.jsonl`. Their header `id` is the child's UUID,
+//! shared with its canonical session; controller and context source can differ.
 
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) mod runtime;
 pub use runtime::RmuxRuntime;
@@ -271,6 +271,8 @@ pub struct SessionMeta {
     pub model: Option<String>,
     pub is_subagent: bool,
     pub task_id: Option<String>,
+    pub task_ids: Vec<String>, // unique attempt aliases, same suffix convention as task_id
+    pub fork: Option<ForkInfo>,
     pub parent_session_id: Option<String>, // explicit durable parent UUID, when unambiguous
     pub parent_session_path: Option<String>, // canonical explicit parent, or legacy text match
     pub message_count: usize,
@@ -288,9 +290,94 @@ pub struct SessionMeta {
     pub engine: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkInfo {
+    pub task_id: String,
+    pub parent_session_id: String,
+    pub source_session_id: String,
+    pub source_entry_id: Option<String>,
+    pub source_task_id: Option<String>,
+    pub inherited_entry_count: usize,
+}
+
+impl ForkInfo {
+    // Only contiguous model-facing messages are inherited. Never trust a
+    // damaged count past the first run marker (or any other non-message).
+    fn inherited(&mut self, n: usize, kind: &str) -> bool {
+        if kind != "message" {
+            self.inherited_entry_count = self.inherited_entry_count.min(n);
+        }
+        n < self.inherited_entry_count
+    }
+}
+
+fn durable_task_suffix(value: &str) -> Option<&str> {
+    let suffix = value.strip_prefix("task-")?;
+    let (time, code) = suffix.split_once('-')?;
+    let valid = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    (value.len() <= 256 && valid(time) && valid(code)).then_some(suffix)
+}
+
+// IDs are opaque. Never resolve parentSession (a path on the originating
+// machine), and never treat the source of inherited context as the owner.
+pub fn parse_fork(header: &Value) -> Option<ForkInfo> {
+    fn id(v: &Value) -> Option<&str> {
+        v.as_str().filter(|s| !s.is_empty() && !s.starts_with('.') && s.len() <= 256
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+    }
+    fn task(v: &Value) -> Option<String> {
+        let value = v.as_str()?;
+        durable_task_suffix(value)?;
+        Some(value.to_owned())
+    }
+    let fork = header.get("subagentFork")?;
+    let child = id(header.get("id")?)?;
+    let parent = id(fork.get("parentSessionId")?)?;
+    let source = id(fork.get("sourceSessionId")?)?;
+    let count = usize::try_from(fork.get("inheritedEntryCount")?.as_u64()?).ok()?;
+    if header.get("type")?.as_str()? != "session" || fork.get("version")?.as_u64()? != 1
+        || id(fork.get("childId")?)? != child || parent == child || source == child || count == 0 {
+        return None;
+    }
+    Some(ForkInfo {
+        task_id: task(fork.get("taskId")?)?,
+        parent_session_id: parent.to_owned(),
+        source_session_id: source.to_owned(),
+        source_entry_id: match fork.get("sourceEntryId") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(id(v)?.to_owned()),
+        },
+        source_task_id: match fork.get("sourceTaskId") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(task(v)?),
+        },
+        inherited_entry_count: count,
+    })
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirstRequest {
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+pub fn first_request(usage: &Value) -> Option<FirstRequest> {
+    // An unreported cache counter is not evidence of a zero-cache request.
+    let input = usage.get("input")?.as_u64()?;
+    let cache_read = usage.get("cacheRead")?.as_u64()?;
+    let cache_write = usage.get("cacheWrite").map_or(Some(0), Value::as_u64)?;
+    (input > 0 || cache_read > 0 || cache_write > 0).then_some(FirstRequest {
+        input, cache_read, cache_write,
+    })
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
+    pub first_request: Option<FirstRequest>,
     pub token_count: u64,
     pub message_count: usize,
     pub model: Option<String>,
@@ -345,6 +432,7 @@ pub struct SessionDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
     pub task_id: Option<String>,
+    pub fork: Option<ForkInfo>,
     pub stats: Stats,
     pub entries: Vec<Entry>,
     pub active: Vec<usize>, // indices of the active branch, root -> leaf
@@ -422,13 +510,13 @@ fn task_id_from_filename(name: &str) -> Option<String> {
 // Listing
 // ---------------------------------------------------------------------------
 
-/// 目录指纹:所有会话文件 + agent-log 的最新 mtime。会话写入/新会话/子代理
+/// 目录指纹:所有会话文件 + agent-log 的文件名、mtime 和大小。会话写入/新会话/子代理
 /// 活动都会触发变化;纯进程状态变化(attach/detach)由 TTL 兜底。
 fn agent_state_fingerprint() -> (u64, u64) {
     #[cfg(test)] switching_tests::record("fingerprint");
     (
-        newest_mtime_secs(&sessions_dir()),
-        newest_mtime_secs(&pi_agent_dir().join("agent-logs")),
+        tree_fingerprint(&sessions_dir()),
+        tree_fingerprint(&pi_agent_dir().join("agent-logs")),
     )
 }
 
@@ -453,7 +541,7 @@ pub fn list_projects() -> Vec<Project> {
     let root = sessions_dir();
     let mut out = Vec::new();
     let evidence = ListEvidence::read(source.clone(), fp);
-    let (_, task_by_uuid, _, _) = &evidence.index;
+    let (_, task_by_uuid, _, _) = &evidence.workers.index;
     let alive = &evidence.alive;
     let rmux_map = &evidence.rmux;
     // alive_terminal_pis() spawns ps+lsof; compute once, not per project
@@ -488,11 +576,7 @@ pub fn list_projects() -> Vec<Project> {
                     if !fname.ends_with(".jsonl") {
                         continue;
                     }
-                    count += 1;
                     let is_mirror = fname.contains("subagent-task-");
-                    if is_mirror {
-                        sub_count += 1;
-                    }
                     let Some(md) = fmetadata(&fpath) else {
                         continue;
                     };
@@ -511,7 +595,11 @@ pub fn list_projects() -> Vec<Project> {
                         // either a real file or its later mirror may own the pane.
                         rmux_count.observe(u, fpath.to_string_lossy().as_ref(), rmux_map);
                         if seen_uuids.insert(u.to_string()) {
+                            // Mirrors are attempts, not additional sessions. Sync
+                            // launches and canonical forks may have no mirror.
+                            count += 1;
                             if let Some(tasks) = task_by_uuid.get(u) {
+                                sub_count += 1;
                                 // Task activity and rmux location are independent.
                                 let is_running = tasks.iter().any(|t| alive.contains(t));
                                 if is_running {
@@ -597,57 +685,78 @@ fn first_line_reader(reader: impl std::io::Read) -> std::io::Result<Option<Strin
 }
 
 type LogPreamble = (Option<String>, Option<String>);
-type PreambleCache = HashMap<PathBuf, ((std::time::SystemTime, u64), LogPreamble)>;
-static PREAMBLE_CACHE: OnceLock<Mutex<PreambleCache>> = OnceLock::new();
+type PreambleCache<T> = HashMap<PathBuf, ((std::time::SystemTime, u64), T)>;
+static PREAMBLE_CACHE: OnceLock<Mutex<PreambleCache<PreambleRead>>> = OnceLock::new();
 
+#[derive(Clone, Default)]
 struct PreambleRead {
     parsed: LogPreamble,
+    task: Option<(String, String)>, // declared task ID + bounded title, never transcript text
     cacheable: bool,
 }
 
-/// Cache only parsed IDs (never transcript text). Both global-index passes and
-/// later rebuilds reuse unchanged source-qualified files. A racing write/read,
-/// malformed preamble or unavailable metadata is never published to the cache.
-fn agent_log_preamble(p: &Path) -> LogPreamble {
-    let key = if p.is_absolute() { p.to_path_buf() } else {
-        let Ok(cwd) = std::env::current_dir() else { return (None, None) };
-        cwd.join(p)
-    };
+fn agent_log_preamble(p: &Path) -> PreambleRead {
+    let Some(key) = abs_cache_key(p) else { return PreambleRead::default(); };
     let mut cache = PREAMBLE_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
-    cached_log_preamble(&key, &mut cache, || snapshot_stamp(&key), || {
+    cached_preamble(&key, &mut cache, || snapshot_stamp(&key), || {
         agent_log_preamble_reader(fs::File::open(&key)?)
-    })
+    }, |r| r)
 }
 
+#[cfg(test)]
 fn cached_log_preamble(
     key: &Path,
-    cache: &mut PreambleCache,
+    cache: &mut PreambleCache<LogPreamble>,
     stamp: impl Fn() -> Option<(std::time::SystemTime, u64)>,
     read: impl FnOnce() -> std::io::Result<PreambleRead>,
 ) -> LogPreamble {
+    cached_preamble(key, cache, stamp, read, |r| r.parsed)
+}
+
+// Reuse unchanged source-qualified files. A racing write/read, malformed
+// preamble or unavailable metadata is never published to the cache.
+fn cached_preamble<T: Clone + Default>(
+    key: &Path,
+    cache: &mut PreambleCache<T>,
+    stamp: impl Fn() -> Option<(std::time::SystemTime, u64)>,
+    read: impl FnOnce() -> std::io::Result<PreambleRead>,
+    project: impl FnOnce(PreambleRead) -> T,
+) -> T {
     let Some(before) = stamp() else {
         cache.remove(key);
-        return (None, None);
+        return T::default();
     };
     if let Some((old_stamp, parsed)) = cache.get(key) {
         if *old_stamp == before {
             let parsed = parsed.clone();
             if stamp() == Some(before) { return parsed; }
             cache.remove(key);
-            return (None, None);
+            return T::default();
         }
     }
     cache.remove(key);
-    let Ok(result) = read() else { return (None, None) };
-    if stamp() != Some(before) { return (None, None); }
+    let Ok(result) = read() else { return T::default() };
+    if stamp() != Some(before) { return T::default(); }
     // Marker-less legacy logs may cache their valid child ID. Unknown/malformed
     // results and unusually large non-UUID strings remain uncached.
-    if result.cacheable && result.parsed.0.as_ref().is_some_and(|s| !s.is_empty())
-        && result.parsed.0.iter().chain(result.parsed.1.iter()).all(|s| s.len() <= 256) {
+    let cacheable = result.cacheable && result.parsed.0.as_ref().is_some_and(|s| !s.is_empty())
+        && result.parsed.0.iter().chain(result.parsed.1.iter()).all(|s| s.len() <= 256);
+    let value = project(result);
+    if cacheable {
         if cache.len() >= 16_384 { cache.clear(); }
-        cache.insert(key.to_path_buf(), (before, result.parsed.clone()));
+        cache.insert(key.to_path_buf(), (before, value.clone()));
     }
-    result.parsed
+    value
+}
+
+fn task_preview(v: &Value) -> Option<(String, String)> {
+    let task_id = v.get("taskId")?.as_str()?;
+    let task = v.get("task")?.as_str()?.trim();
+    if task_id.len() > 256 || task.is_empty() { return None; }
+    let mut chars = task.chars();
+    let mut title: String = chars.by_ref().take(140).collect();
+    if chars.next().is_some() { title.push('…'); }
+    Some((task_id.to_owned(), title))
 }
 
 /// Same 64 KiB / 64-row preamble as before, but stop actual reads once both
@@ -658,6 +767,7 @@ fn agent_log_preamble_reader(reader: impl std::io::Read) -> std::io::Result<Prea
     let mut row = Vec::new();
     let mut session_id = None;
     let mut parent_id = None;
+    let mut task = None;
     let mut cacheable = true;
     for _ in 0..64 {
         row.clear();
@@ -672,6 +782,16 @@ fn agent_log_preamble_reader(reader: impl std::io::Read) -> std::io::Result<Prea
             Some("session") if session_id.is_none() => {
                 session_id = v.get("id").and_then(|x| x.as_str()).map(str::to_string);
             }
+            // A sync launch prepends a desktop-only session before the
+            // assignment. Discard it *before* parent + session can early-exit;
+            // a launch still in progress must never claim that synthetic ID.
+            Some("pi_subagent_task") => {
+                session_id = None;
+                task = task_preview(&v);
+            }
+            Some("pi_subagent_launch") if v.get("mode").and_then(Value::as_str) == Some("sync") => {
+                session_id = None;
+            }
             Some("pi_subagent_parent") if parent_id.is_none() => {
                 parent_id = v.get("parentId").and_then(|x| x.as_str()).map(str::to_string);
             }
@@ -679,7 +799,7 @@ fn agent_log_preamble_reader(reader: impl std::io::Read) -> std::io::Result<Prea
         }
         if session_id.is_some() && parent_id.is_some() { break; }
     }
-    Ok(PreambleRead { parsed: (session_id, parent_id), cacheable })
+    Ok(PreambleRead { parsed: (session_id, parent_id), task, cacheable })
 }
 
 /// Look up a model's context window from `~/.pi/agent/models.json`
@@ -776,8 +896,8 @@ pub fn session_id(path: &str) -> Option<String> {
 
 // ---------------------------------------------------------------------------
 // Subagent detection: a session is a subagent if its uuid appears in any
-// agent-logs/task-*.jsonl first line, or in a *subagent-task-* mirror header,
-// or its filename contains "subagent-task-". The pi-subagent-durable extension
+// agent-logs/task-*.jsonl preamble, in a *subagent-task-* mirror header,
+// or in a canonical v1 fork header. The pi-subagent-durable extension
 // spawns real pi sessions (normal filenames) that ALSO have a slim mirror file
 // and a task log — all sharing the same session uuid.
 // ---------------------------------------------------------------------------
@@ -798,6 +918,7 @@ fn abs_cache_key(p: &Path) -> Option<PathBuf> {
 struct HeaderInfo {
     id: Option<String>,
     cwd: Option<String>,
+    fork: Option<ForkInfo>,
 }
 
 #[derive(Clone, Default)]
@@ -816,7 +937,7 @@ fn cached_header_info(path: &Path, md: &Fmeta) -> HeaderInfo {
     {
         let cache = HEADER_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
         if let Some((stamp, info)) = cache.get(&key) {
-            if *stamp == (md.mtime, md.size) {
+            if *stamp == (md.mtime_ns, md.size) {
                 return info.clone();
             }
         }
@@ -826,6 +947,7 @@ fn cached_header_info(path: &Path, md: &Fmeta) -> HeaderInfo {
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
             info.id = v.get("id").and_then(|x| x.as_str()).map(str::to_string);
             info.cwd = v.get("cwd").and_then(|x| x.as_str()).map(str::to_string);
+            info.fork = parse_fork(&v);
         }
     }
     if info.id.is_some() {
@@ -833,7 +955,7 @@ fn cached_header_info(path: &Path, md: &Fmeta) -> HeaderInfo {
         if cache.len() >= 32_768 {
             cache.clear();
         }
-        cache.insert(key, ((md.mtime, md.size), info.clone()));
+        cache.insert(key, ((md.mtime_ns, md.size), info.clone()));
     }
     info
 }
@@ -844,7 +966,7 @@ fn cached_mirror_info(path: &Path, md: &Fmeta, include_prompt: bool) -> MirrorIn
     let Some(key) = abs_cache_key(path) else {
         return MirrorInfo::default();
     };
-    let stamp = (md.mtime, md.size);
+    let stamp = (md.mtime_ns, md.size);
     {
         let cache = MIRROR_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
         if let Some((old_stamp, has_prompt_scan, info)) = cache.get(&key) {
@@ -909,42 +1031,35 @@ fn read_mirror_info(reader: impl std::io::Read, include_prompt: bool) -> MirrorI
     info
 }
 
-fn newest_mtime_secs(dir: &Path) -> u64 {
-    let mut newest = 0u64;
+// Order-independent fingerprint over the same metadata walk. A max-second
+// timestamp misses the real header appended just after a synthetic sync
+// preamble, and older task logs arriving via snapshot sync.
+fn tree_fingerprint(dir: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut sum = 0u64;
+    let mut observe = |entry: &fs::DirEntry| {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") { return; }
+        let Ok(md) = entry.metadata() else { return; };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut hasher);
+        md.modified().ok().hash(&mut hasher);
+        md.len().hash(&mut hasher);
+        sum = sum.wrapping_add(hasher.finish());
+    };
     if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                if let Ok(sub) = fs::read_dir(&p) {
-                    for f in sub.flatten() {
-                        let fp = f.path();
-                        if fp.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-                            continue;
-                        }
-                        if let Ok(md) = f.metadata() {
-                            if let Ok(mt) = md.modified() {
-                                if let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH) {
-                                    newest = newest.max(d.as_secs());
-                                }
-                            }
-                        }
-                    }
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Ok(sub) = fs::read_dir(path) {
+                    for file in sub.flatten() { observe(&file); }
                 }
             } else {
-                if p.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-                    continue;
-                }
-                if let Ok(md) = e.metadata() {
-                    if let Ok(mt) = md.modified() {
-                        if let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH) {
-                            newest = newest.max(d.as_secs());
-                        }
-                    }
-                }
+                observe(&entry);
             }
         }
     }
-    newest
+    sum
 }
 
 type SubIdx = (
@@ -953,31 +1068,41 @@ type SubIdx = (
     HashMap<String, Vec<PathBuf>>, // child UUID -> candidate mirrors for legacy matching
     HashMap<String, Option<String>>, // child UUID -> explicit parent UUID; None = conflicting claims
 );
-static SUB_IDX: OnceLock<Mutex<Option<(InventorySource, u64, SubIdx)>>> = OnceLock::new();
+// The global walk already reads each task preamble. Keep the bounded title
+// next to that snapshot, not in the per-session cache (a reload need not have
+// written a single byte to the canonical file yet).
+struct SubagentInventory {
+    index: SubIdx,
+    titles: HashMap<String, (String, String)>, // task suffix -> (child UUID, assignment)
+}
+type IndexCache = Option<(InventorySource, (u64, u64), Arc<SubagentInventory>)>;
+static SUB_IDX: OnceLock<Mutex<IndexCache>> = OnceLock::new();
 
 pub fn subagent_index() -> SubIdx {
-    subagent_index_with_fingerprint(inventory_source(), agent_state_fingerprint())
+    subagent_index_with_fingerprint(inventory_source(), agent_state_fingerprint()).index.clone()
 }
 
-fn subagent_index_with_fingerprint(mut source: InventorySource, fp: (u64, u64)) -> SubIdx {
+fn subagent_index_with_fingerprint(mut source: InventorySource, fp: (u64, u64)) -> Arc<SubagentInventory> {
     #[cfg(test)] switching_tests::record("index");
     // Header/log association depends on the data tree, not process snapshots.
     // A PS-only refresh must not trigger another global header rebuild.
     source.ps = None;
     source.rmux = None;
     let mut cache = SUB_IDX.get_or_init(|| Mutex::new(None)).lock().unwrap();
-    let key = fp.0 ^ fp.1;
+    // Keep both fingerprints: combining the prior max-second timestamps
+    // with XOR lost simultaneous session + log writes (t ^ t == 0).
     if let Some((prev_source, k, idx)) = cache.as_ref() {
-        if *prev_source == source && *k == key {
+        if *prev_source == source && *k == fp {
             return idx.clone();
         }
     }
-    let idx = build_subagent_index(&source);
-    *cache = Some((source, key, idx.clone()));
+    let idx = Arc::new(build_subagent_index(&source));
+    *cache = Some((source, fp, idx.clone()));
     idx
 }
 
-fn build_subagent_index(source: &InventorySource) -> SubIdx {
+fn build_subagent_index(source: &InventorySource) -> SubagentInventory {
+    let mut titles = HashMap::new();
     // uuid -> taskIds (一个会话 reload 后可能有多个任务:旧已死 + 新在跑)
     let mut by_uuid: HashMap<String, Vec<String>> = HashMap::new();
     // Keep all eligible mirrors in scan order (including prior reloads and
@@ -1010,7 +1135,7 @@ fn build_subagent_index(source: &InventorySource) -> SubIdx {
     };
 
     // Single pass over agent-logs
-    let mut log_entries: Vec<(Option<String>, String, Option<String>, i64)> = Vec::new();
+    let mut log_entries = Vec::new();
     let logs_dir = source.root.join("agent-logs");
     if let Ok(fd) = fs::read_dir(&logs_dir) {
         for f in fd.flatten() {
@@ -1022,15 +1147,16 @@ fn build_subagent_index(source: &InventorySource) -> SubIdx {
             let Some(md) = fmetadata(&fpath) else {
                 continue;
             };
-            let (session_id, parent_id) = agent_log_preamble(&fpath);
-            if let Some(id) = session_id {
-                claim(&id, md.created);
-                let task_id = name
-                    .strip_prefix("task-")
-                    .and_then(|s| s.strip_suffix(".jsonl"))
-                    .map(|s| s.to_string());
-                log_entries.push((task_id, id, parent_id, md.mtime));
+            let log = agent_log_preamble(&fpath);
+            let (Some(id), parent_id) = log.parsed else { continue; };
+            let Some(task) = name.strip_suffix(".jsonl") else { continue; };
+            let Some(suffix) = task.strip_prefix("task-") else { continue; };
+            if let Some((declared, title)) = log.task {
+                if declared != task { continue; }
+                titles.insert(suffix.to_owned(), (id.clone(), title));
             }
+            claim(&id, md.created);
+            log_entries.push((suffix.to_owned(), id, parent_id, md.mtime));
         }
     }
 
@@ -1055,6 +1181,15 @@ fn build_subagent_index(source: &InventorySource) -> SubIdx {
                     if !name.contains("subagent-task-") {
                         let info = cached_header_info(&fpath, &md);
                         if let Some(id) = info.id {
+                            if let Some(fork) = info.fork {
+                                // A canonical fork is itself evidence of worker creation,
+                                // even if only a much later resume log is still available.
+                                claim(&id, md.created);
+                                by_uuid.entry(id.clone()).or_default();
+                                // Use only the explicit controller. A log marker (including
+                                // a tied conflict) takes precedence over the original header.
+                                record_parent_claim(&mut parent_claims, id.clone(), i64::MIN, fork.parent_session_id);
+                            }
                             session_created.entry(id).or_insert(md.created);
                         }
                     } else {
@@ -1087,11 +1222,7 @@ fn build_subagent_index(source: &InventorySource) -> SubIdx {
         if corrupted_log(&id) {
             continue; // corrupted log: session id is a main session
         }
-        if let Some(t) = &task_id {
-            by_uuid.entry(id.clone()).or_default().push(t.clone());
-        } else {
-            by_uuid.entry(id.clone()).or_default();
-        }
+        by_uuid.entry(id.clone()).or_default().push(task_id);
         if let Some(parent) = parent_id {
             record_parent_claim(&mut parent_claims, id, mtime, parent);
         }
@@ -1109,12 +1240,21 @@ fn build_subagent_index(source: &InventorySource) -> SubIdx {
         mirrors_by_uuid.entry(id).or_default().push(path);
     }
 
+    // One run usually has both a mirror and a log. Keep the order stable
+    // independent of readdir; generated task suffixes start with base36 time.
+    for tasks in by_uuid.values_mut() {
+        tasks.sort_unstable();
+        tasks.dedup();
+    }
     let uuids: HashSet<String> = by_uuid.keys().cloned().collect();
     let parent_by_uuid = parent_claims
         .into_iter()
         .map(|(child, (_, parent))| (child, parent))
         .collect();
-    (uuids, by_uuid, mirrors_by_uuid, parent_by_uuid)
+    SubagentInventory {
+        index: (uuids, by_uuid, mirrors_by_uuid, parent_by_uuid),
+        titles,
+    }
 }
 
 /// Task lifecycle, process-alive aware:
@@ -1338,7 +1478,7 @@ fn pick_task<'a>(tasks: &'a [String], alive: &HashSet<String>) -> Option<&'a Str
     tasks
         .iter()
         .find(|t| alive.contains(*t))
-        .or_else(|| tasks.first())
+        .or_else(|| tasks.last()) // sorted launch suffixes; report the latest inactive attempt
 }
 
 fn task_status(task_id: &str, alive: &HashSet<String>) -> TaskStatus {
@@ -1405,7 +1545,7 @@ pub fn session_status(path: String) -> String {
 // One copy of current validated ownership and association evidence per list.
 // All existing source/2s/age guards remain in the underlying readers.
 struct ListEvidence {
-    index: SubIdx,
+    workers: Arc<SubagentInventory>,
     registry: HashMap<u32, RuntimeEntry>,
     registered_paths: HashSet<String>,
     alive: HashSet<String>,
@@ -1414,15 +1554,15 @@ struct ListEvidence {
 impl ListEvidence {
     fn read(source: InventorySource, fp: (u64, u64)) -> Self {
         #[cfg(test)] let mut timing = perf_tests::PhaseTimer::new();
-        let index = subagent_index_with_fingerprint(source, fp);
+        let workers = subagent_index_with_fingerprint(source, fp);
         #[cfg(test)] timing.mark("evidence-index");
         let registry = runtime_registry();
         let registered_paths = registry.values().map(|e| e.session_path.clone()).collect();
-        let alive = alive_task_ids_with_registry(&index.1, &registry);
+        let alive = alive_task_ids_with_registry(&workers.index.1, &registry);
         #[cfg(test)] timing.mark("evidence-registry-and-ps");
         let rmux = rmux_runtime_map_with_evidence(Some(&registry), Some(&alive));
         #[cfg(test)] timing.mark("evidence-rmux");
-        Self { index, registry, registered_paths, alive, rmux }
+        Self { workers, registry, registered_paths, alive, rmux }
     }
 }
 
@@ -1431,7 +1571,7 @@ pub fn list_running() -> Vec<RunningSession> {
     let root = sessions_dir();
     let running = running_set().lock().map(|s| s.clone()).unwrap_or_default();
     let evidence = ListEvidence::read(inventory_source(), agent_state_fingerprint());
-    let (sub_uuids, task_by_uuid, _, _) = &evidence.index;
+    let (sub_uuids, task_by_uuid, _, _) = &evidence.workers.index;
     let alive = &evidence.alive;
     let rmux_map = &evidence.rmux;
     let mut seen: HashSet<String> = HashSet::new();
@@ -1468,11 +1608,8 @@ pub fn list_running() -> Vec<RunningSession> {
                     let spath = path.to_string_lossy().to_string();
                     let is_sub = is_mirror || sub_uuids.contains(&id);
                     let task_id = if is_sub {
-                        task_id_from_filename(&fname).or_else(|| {
-                            task_by_uuid
-                                .get(&id)
-                                .and_then(|tasks| pick_task(tasks, alive).cloned())
-                        })
+                        task_by_uuid.get(&id).and_then(|tasks| pick_task(tasks, alive).cloned())
+                            .or_else(|| task_id_from_filename(&fname))
                     } else {
                         None
                     };
@@ -1492,8 +1629,7 @@ pub fn list_running() -> Vec<RunningSession> {
                         &fname,
                         &md,
                         &running,
-                        sub_uuids,
-                        task_by_uuid,
+                        &evidence.workers,
                         alive,
                     )
                     .and_then(|m| m.first_message)
@@ -2574,7 +2710,7 @@ fn dir_fingerprint(dir: &std::path::Path) -> Option<Vec<(String, i64, u64)>> {
     let mut v = Vec::new();
     for f in fs::read_dir(dir).ok()?.flatten() {
         let md = fmetadata(&f.path())?;
-        v.push((f.file_name().to_string_lossy().into_owned(), md.mtime, md.size));
+        v.push((f.file_name().to_string_lossy().into_owned(), md.mtime_ns, md.size));
     }
     v.sort();
     Some(v)
@@ -2619,7 +2755,7 @@ fn read_dir_with_meta(dir: &Path) -> Option<(SessionFingerprint, Vec<(String, Pa
         let path = f.path();
         let md = fmetadata(&path)?;
         let fname = f.file_name().to_string_lossy().into_owned();
-        fp.push((fname.clone(), md.mtime, md.size));
+        fp.push((fname.clone(), md.mtime_ns, md.size));
         if fname.ends_with(".jsonl") {
             jsonls.push((fname, path, md));
         }
@@ -2647,13 +2783,13 @@ pub fn list_sessions(project_key: &str) -> Vec<SessionMeta> {
     #[cfg(test)] timing.mark("evidence");
     let alive = &evidence.alive;
     let rmux_map = &evidence.rmux;
-    let (sub_uuids, task_by_uuid, mirrors_by_uuid, parent_by_uuid) = &evidence.index;
+    let (_, _, mirrors_by_uuid, parent_by_uuid) = &evidence.workers.index;
 
     let mut real_ids: HashSet<String> = HashSet::new();
     if let Some((_, files)) = &dir_data {
         let mut mirrors: Vec<&(String, PathBuf, Fmeta)> = Vec::new();
         let push_meta = |path: &Path, fname: &str, md: &Fmeta, out: &mut Vec<SessionMeta>| -> Option<String> {
-            let mut m = parse_meta_with_md(path, fname, md, &running, &sub_uuids, &task_by_uuid, &alive)?;
+            let mut m = parse_meta_with_md(path, fname, md, &running, &evidence.workers, alive)?;
             let id = m.id.clone();
             let runtime = rmux_map.get(&m.path);
             apply_rmux_runtime(&mut m, runtime);
@@ -2661,8 +2797,10 @@ pub fn list_sessions(project_key: &str) -> Vec<SessionMeta> {
                 m.running = running.contains(&m.path);
                 m.sleeping = false;
                 m.interrupted = false;
-                if let Some(tid) = &m.task_id {
-                    match task_status(tid, &alive) {
+                // A header-only task ID is a display alias, not evidence
+                // of ownership of an arbitrary same-named log.
+                if let Some(tid) = evidence.workers.index.1.get(&m.id).and_then(|ts| pick_task(ts, alive)) {
+                    match task_status(tid, alive) {
                         TaskStatus::Running => m.running = true,
                         TaskStatus::Sleeping => m.sleeping = true,
                         TaskStatus::Interrupted => m.interrupted = true,
@@ -2709,6 +2847,8 @@ pub fn list_sessions(project_key: &str) -> Vec<SessionMeta> {
                             model: None,
                             is_subagent: true,
                             task_id: None,
+                            task_ids: Vec::new(),
+                            fork: None,
                             parent_session_id: None,
                             parent_session_path: None,
                             message_count: 0,
@@ -2820,7 +2960,7 @@ fn legacy_parent_calls(
     parents: &HashMap<String, Option<String>>,
     collect: impl FnOnce() -> Vec<ParentCall>,
 ) -> Vec<ParentCall> {
-    if sessions.iter().any(|m| m.is_subagent && !parents.contains_key(&m.id)) {
+    if sessions.iter().any(|m| m.is_subagent && m.fork.is_none() && !parents.contains_key(&m.id)) {
         collect()
     } else {
         Vec::new()
@@ -2834,7 +2974,7 @@ fn legacy_mirror_prompts(
 ) -> HashMap<String, Vec<String>> {
     let mut prompts = HashMap::<String, Vec<String>>::new();
     for m in sessions {
-        if !m.is_subagent || parents.contains_key(&m.id) {
+        if !m.is_subagent || m.fork.is_some() || parents.contains_key(&m.id) {
             continue;
         }
         let Some(paths) = mirrors.get(&m.id) else { continue; };
@@ -2870,13 +3010,19 @@ fn link_session_parents(
         if !m.is_subagent {
             continue;
         }
+        // The UI also resolves attempts via the parent UUID; suppress that
+        // route as well as the path when real files are ambiguous.
+        if ambiguous_ids.contains(&m.id) { continue; }
         if let Some(parent_id) = parent_by_uuid.get(&m.id) {
-            m.parent_session_id = parent_id.clone();
+            m.parent_session_id = parent_id.as_ref().filter(|p| !ambiguous_ids.contains(*p)).cloned();
             m.parent_session_path = explicit_paths.get(&m.id).cloned();
             // An explicit marker is authoritative. If its parent file is not
             // in the synced session tree, or lineage is unsafe, do not guess.
             continue;
         }
+        // A fork discovered between inventory and list reads must never
+        // fall through to legacy text matching.
+        if m.fork.is_some() { continue; }
         let match_texts = match_text_by_uuid
             .get(&m.id)
             .cloned()
@@ -3048,86 +3194,87 @@ fn explicit_parent_paths(
     paths
 }
 
-#[allow(dead_code)]
-fn parse_meta(
-    path: &Path,
-    fname: &str,
-    running: &HashSet<String>,
-    sub_uuids: &HashSet<String>,
-    task_by_uuid: &HashMap<String, Vec<String>>,
-    alive: &HashSet<String>,
-) -> Option<SessionMeta> {
-    let md = fmetadata(path)?;
-    parse_meta_with_md(path, fname, &md, running, sub_uuids, task_by_uuid, alive)
-}
+const MAX_TASK_ALIASES: usize = 64;
 
 fn parse_meta_with_md(
     path: &Path,
     fname: &str,
     md: &Fmeta,
     running: &HashSet<String>,
-    sub_uuids: &HashSet<String>,
-    task_by_uuid: &HashMap<String, Vec<String>>,
+    workers: &SubagentInventory,
     alive: &HashSet<String>,
 ) -> Option<SessionMeta> {
-    // per-file cache keyed on (mtime, size): steady-state refreshes re-read
-    // only the files that actually changed
-    type MetaCache = HashMap<String, (i64, u64, SessionMeta)>;
-    static META_CACHE: OnceLock<Mutex<MetaCache>> = OnceLock::new();
-    let pstr = path.to_string_lossy().into_owned();
-    {
-        let cache = META_CACHE
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap();
-        if let Some((mt, sz, m)) = cache.get(&pstr) {
-            if md.mtime == *mt && md.size == *sz {
-                let mut current = m.clone();
-                current.running = running.contains(&pstr);
-                if current.is_subagent {
-                    current.task_id = task_id_from_filename(fname).or_else(|| task_by_uuid
-                        .get(&current.id).and_then(|tasks| pick_task(tasks, alive).cloned()));
-                }
-                return Some(current);
+    // Reapply current evidence even on file-cache hits. Logs and mirrors
+    // can arrive, resume, or disappear independently of the canonical file.
+    let mut m = file_meta(path, md)?;
+    m.running = running.contains(&m.path);
+    let (uuids, tasks_by_uuid, _, _) = &workers.index;
+    m.is_subagent = m.fork.is_some() || fname.contains("subagent-task-") || uuids.contains(&m.id);
+    if m.is_subagent {
+        let tasks = tasks_by_uuid.get(&m.id).map(Vec::as_slice).unwrap_or_default();
+        let original = m.fork.as_ref().and_then(|f| f.task_id.strip_prefix("task-"));
+        m.task_id = pick_task(tasks, alive).cloned()
+            .or_else(|| task_id_from_filename(fname))
+            .or_else(|| original.map(str::to_owned));
+        // Keep the fork's assignment and current attempt even on very long
+        // reload chains, then fill remaining slots with the newest aliases.
+        let tail_runs = std::mem::take(&mut m.task_ids);
+        let aliases = original.into_iter().chain(m.task_id.as_deref())
+            .chain(tasks.iter().rev().map(String::as_str))
+            .chain(tail_runs.iter().rev().map(String::as_str));
+        for alias in aliases {
+            if alias.is_empty() || alias.len() > 256 || m.task_ids.iter().any(|s| s == alias) {
+                continue;
             }
+            m.task_ids.push(alias.to_owned());
+            if m.task_ids.len() == MAX_TASK_ALIASES { break; }
+        }
+        if let Some(title) = m.task_ids.iter().find_map(|t| {
+            let (child, title) = workers.titles.get(t)?;
+            (child == &m.id).then(|| title.clone())
+        }) {
+            m.first_message = Some(title);
+        } else if m.fork.is_some() || m.first_message.as_deref().is_some_and(|s| {
+            (s.starts_with('@') || s.starts_with("<file ")) && s.contains("pi-worker-task-")
+        }) {
+            m.first_message = None;
         }
     }
-    let (id, cwd, created_iso, name, first_msg, model) = scan_head(path);
-    if id.is_empty() {
-        // not a valid pi session file; skip
-        return None;
+    Some(m)
+}
+
+fn file_meta(path: &Path, md: &Fmeta) -> Option<SessionMeta> {
+    type MetaCache = HashMap<PathBuf, (i64, u64, SessionMeta)>;
+    static META_CACHE: OnceLock<Mutex<MetaCache>> = OnceLock::new();
+    let key = abs_cache_key(path)?;
+    let cache = META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((mt, sz, meta)) = cache.lock().unwrap().get(&key) {
+        if md.mtime_ns == *mt && md.size == *sz {
+            return Some(meta.clone());
+        }
     }
-    let is_sub = fname.contains("subagent-task-") || sub_uuids.contains(&id);
-    let mtime = md.mtime;
-    let size = md.size;
-    let last_msg = tail_preview_with_size(path, size, 160);
-    let spath = path.to_string_lossy().to_string();
-    let task_id = if is_sub {
-        task_id_from_filename(fname).or_else(|| {
-            task_by_uuid
-                .get(&id)
-                .and_then(|tasks| pick_task(tasks, alive).cloned())
-        })
-    } else {
-        None
-    };
+    let ((id, cwd, created_iso, name, first_msg, model), fork) = read_head(fs::File::open(path).ok()?);
+    if id.is_empty() { return None; }
+    let (last_message, task_ids) = read_tail(path, md.size, &id, fork.as_ref()).unwrap_or_default();
     let meta = SessionMeta {
-        path: spath.clone(),
-        id: id.clone(),
+        path: path.to_string_lossy().into_owned(),
+        id,
         cwd,
         name,
         first_message: first_msg,
-        last_message: last_msg,
-        created_iso: created_iso.clone(),
-        created_at: parse_iso_ts(&created_iso).unwrap_or(mtime),
-        updated_at: mtime,
+        last_message,
+        created_at: parse_iso_ts(&created_iso).unwrap_or(md.mtime),
+        created_iso,
+        updated_at: md.mtime,
         model,
-        is_subagent: is_sub,
-        task_id,
+        is_subagent: false,
+        task_id: None,
+        task_ids,
+        fork,
         parent_session_id: None,
         parent_session_path: None,
         message_count: 0,
-        running: running.contains(&spath),
+        running: false,
         sleeping: false,
         interrupted: false,
         in_rmux: false,
@@ -3136,21 +3283,10 @@ fn parse_meta_with_md(
         rmux_dead: false,
         rmux_pi_alive: None,
         term_alive: false,
-        size,
+        size: md.size,
         engine: Some("pi".to_string()),
     };
-    META_CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap()
-        .insert(
-            pstr,
-            (
-                mtime,
-                size,
-                meta.clone(),
-            ),
-        );
+    cache.lock().unwrap().insert(key, (md.mtime_ns, md.size, meta.clone()));
     Some(meta)
 }
 
@@ -3198,7 +3334,7 @@ fn collect_parent_calls(project_key: &str) -> Vec<ParentCall> {
                 continue;
             }
             if let Some(md) = fmetadata(&f.path()) {
-                cur.insert(f.path().to_string_lossy().into_owned(), (md.mtime, md.size));
+                cur.insert(f.path().to_string_lossy().into_owned(), (md.mtime_ns, md.size));
             }
         }
     }
@@ -3239,7 +3375,13 @@ fn refresh_parent_project(
 fn scan_file_for_parent_calls(path: &Path, out: &mut Vec<ParentCall>) {
     let Ok(data) = fs::read(path) else { return };
     let text = String::from_utf8_lossy(&data);
-    for line in text.lines() {
+    // Mixed legacy/new projects may still require this existing scan. Never
+    // attribute subagent tool calls copied from a source to the fork itself.
+    let inherited = text.lines().next().filter(|line| line.len() <= 16 * 1024)
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .and_then(|header| parse_fork(&header))
+        .map_or(0, |fork| fork.inherited_entry_count.saturating_add(1));
+    for line in text.lines().skip(inherited) {
         if !line.contains("subagent") || !line.contains("toolCall") || !line.contains("assistant") {
             continue;
         }
@@ -3415,18 +3557,17 @@ fn common_prefix_len(a: &str, b: &str) -> usize {
 
 struct Fmeta {
     mtime: i64,
+    mtime_ns: i64,
     created: i64,
     size: u64,
 }
 
 fn fmetadata(path: &Path) -> Option<Fmeta> {
     let md = fs::metadata(path).ok()?;
-    let mtime = md
-        .modified()
-        .ok()
+    let modified = md.modified().ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or_default();
+    let mtime = modified.as_secs() as i64;
     // macOS birthtime via created() (falls back to mtime where unavailable)
     let created = md
         .created()
@@ -3436,6 +3577,7 @@ fn fmetadata(path: &Path) -> Option<Fmeta> {
         .unwrap_or(mtime);
     Some(Fmeta {
         mtime,
+        mtime_ns: modified.as_nanos() as i64,
         created,
         size: md.len(),
     })
@@ -3443,15 +3585,13 @@ fn fmetadata(path: &Path) -> Option<Fmeta> {
 
 type HeadMeta = (String, String, String, Option<String>, Option<String>, Option<String>);
 
-/// Read at most 256 KiB / 41 rows, stopping when the existing essentials exist.
-fn scan_head(path: &Path) -> HeadMeta {
-    match fs::File::open(path) {
-        Ok(file) => scan_head_reader(file),
-        Err(_) => (String::new(), String::new(), String::new(), None, None, None),
-    }
+#[cfg(test)]
+fn scan_head_reader(reader: impl std::io::Read) -> HeadMeta {
+    read_head(reader).0
 }
 
-fn scan_head_reader(reader: impl std::io::Read) -> HeadMeta {
+/// Read at most 256 KiB / 41 rows, stopping when the existing essentials exist.
+fn read_head(reader: impl std::io::Read) -> (HeadMeta, Option<ForkInfo>) {
     let mut id = String::new();
     let mut cwd = String::new();
     let mut created = String::new();
@@ -3472,7 +3612,7 @@ fn scan_head_reader(reader: impl std::io::Read) -> HeadMeta {
         match reader.read_until(b'\n', &mut row) {
             Ok(0) => break,
             Ok(_) => {}
-            Err(_) => return (String::new(), String::new(), String::new(), None, None, None),
+            Err(_) => return Default::default(),
         }
         // Match str::lines, including CRLF, lossy UTF-8, and the final fragment
         // at EOF/the byte cap. Never extend a clipped JSON row beyond the cap.
@@ -3497,6 +3637,11 @@ fn scan_head_reader(reader: impl std::io::Read) -> HeadMeta {
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .to_string();
+                if let Some(fork) = parse_fork(&v) {
+                    // The first user prompt belongs to the context source.
+                    // Don't walk a potentially enormous prefix to find @task.md.
+                    return ((id, cwd, created, name, None, None), Some(fork));
+                }
             }
             "session_info" => {
                 name = v.get("name").and_then(|x| x.as_str()).map(|s| s.to_string());
@@ -3519,7 +3664,7 @@ fn scan_head_reader(reader: impl std::io::Read) -> HeadMeta {
             _ => {}
         }
     }
-    (id, cwd, created, name, first_msg, model)
+    ((id, cwd, created, name, first_msg, model), None)
 }
 
 /// Extract readable text preview from a message object.
@@ -3553,48 +3698,66 @@ pub fn text_of_message(m: &Value, max: usize) -> Option<String> {
     Some(chars.into_iter().collect())
 }
 
-/// Preview from the tail of the file (last user/assistant text).
-#[allow(dead_code)]
-fn tail_preview(path: &Path, max_chars: usize) -> Option<String> {
-    let md = fs::metadata(path).ok()?;
-    tail_preview_with_size(path, md.len(), max_chars)
-}
-
-fn tail_preview_with_size(path: &Path, size: u64, max_chars: usize) -> Option<String> {
-    let tail = 16 * 1024u64;
-    let (buf, _off) = if size > tail {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut f = fs::File::open(path).ok()?;
-        f.seek(SeekFrom::End(-(tail as i64))).ok()?;
-        let mut b = vec![0u8; tail as usize];
-        let n = f.read(&mut b).ok()?;
-        (b[..n].to_vec(), true)
-    } else {
-        (fs::read(path).ok()?, false)
-    };
+/// Reuse the existing 16 KiB preview window. If logs have not synced yet,
+/// recent canonical run markers can still provide display aliases. A marker
+/// alone never grants process ownership, changes the parent, or selects a log.
+fn read_tail(
+    path: &Path, size: u64, id: &str, fork: Option<&ForkInfo>,
+) -> Option<(Option<String>, Vec<String>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let start = size.saturating_sub(16 * 1024);
+    let mut file = fs::File::open(path).ok()?;
+    if start > 0 { file.seek(SeekFrom::Start(start)).ok()?; }
+    let mut buf = Vec::with_capacity((size - start) as usize);
+    file.take(size - start).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
-    let mut preview = None;
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let v: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => continue,
+    let text = if start > 0 { text.split_once('\n')?.1 } else { &text };
+    let preview = |v: &Value| -> Option<String> {
+        let m = v.get("message")?;
+        let icon = match m.get("role")?.as_str()? {
+            "user" => "👤",
+            "assistant" => "🤖",
+            _ => return None,
         };
-        if v.get("type").and_then(|t| t.as_str()) != Some("message") {
-            continue;
-        }
-        if let Some(m) = v.get("message") {
-            let role = m.get("role").and_then(|x| x.as_str()).unwrap_or("");
-            if role == "user" || role == "assistant" {
-                if let Some(t) = text_of_message(m, max_chars) {
-                    preview = Some(format!("{}: {}", if role == "user" { "👤" } else { "🤖" }, t));
+        Some(format!("{icon}: {}", text_of_message(m, 160)?))
+    };
+    // Keep the inexpensive reverse lookup on the ordinary session hot path.
+    let Some(fork) = fork else {
+        let last = text.lines().rev().find_map(|line| {
+            let v = serde_json::from_str::<Value>(line).ok()?;
+            if v.get("type")?.as_str()? != "message" { return None; }
+            preview(&v)
+        });
+        return Some((last, Vec::new()));
+    };
+    let mut last = None;
+    let mut attempts = Vec::new();
+    let mut inherited = if start == 0 { fork.inherited_entry_count } else { 0 };
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue; };
+        let kind = v.get("type").and_then(Value::as_str);
+        if kind == Some("session") { continue; }
+        if kind != Some("message") {
+            inherited = 0;
+            if kind == Some("custom") && v.get("customType").and_then(Value::as_str) == Some("subagent-run-v1")
+                && v.pointer("/data/sessionId").and_then(Value::as_str) == Some(id)
+                && v.pointer("/data/parentSessionId").and_then(Value::as_str) == Some(fork.parent_session_id.as_str())
+            {
+                if let Some(alias) = v.pointer("/data/taskId").and_then(Value::as_str).and_then(durable_task_suffix) {
+                    attempts.push(alias.to_owned());
                 }
             }
+            continue;
+        }
+        if inherited > 0 {
+            inherited -= 1;
+            continue;
+        }
+        if let Some(text) = preview(&v) {
+            last = Some(text);
         }
     }
-    preview
+    Some((last, attempts))
 }
 
 // ---------------------------------------------------------------------------
@@ -3620,6 +3783,9 @@ pub fn session_detail(path: &str) -> Result<SessionDetail, String> {
     let mut thinking_level: Option<String> = None;
     let mut context_tokens: Option<u64> = None;
     let mut cost_total = 0.0f64;
+    let mut fork = None;
+    let mut initial_request = None;
+    let mut saw_assistant = false;
 
     let is_agy = crate::agy::is_agy_path(path);
     if is_agy {
@@ -3644,6 +3810,9 @@ pub fn session_detail(path: &str) -> Result<SessionDetail, String> {
         };
         let t = v.get("type").and_then(|x| x.as_str()).unwrap_or("").to_string();
         if t == "session" {
+            if !is_agy && entries.is_empty() {
+                fork = parse_fork(&v);
+            }
             header_id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
             cwd = v.get("cwd").and_then(|x| x.as_str()).unwrap_or("").to_string();
             created = v
@@ -3687,9 +3856,11 @@ pub fn session_detail(path: &str) -> Result<SessionDetail, String> {
                 context_tokens = Some(in_tok + cache_tok);
             }
         }
-        // accumulate stats (last occurrence wins for model/provider/thinking)
-        if let Some(m) = &entry.model {
-            model = Some(m.clone());
+        // The frozen prefix remains fully browsable, but its usage, model
+        // and message count belong to the source, not to this worker.
+        let inherited = fork.as_mut().is_some_and(|f| f.inherited(entries.len(), &t));
+        if !inherited && entry.model.is_some() {
+            model = entry.model.clone();
         }
         if t == "model_change" {
             if let Some(p) = v.get("provider").and_then(|x| x.as_str()) {
@@ -3701,7 +3872,7 @@ pub fn session_detail(path: &str) -> Result<SessionDetail, String> {
                 thinking_level = Some(lv.to_string());
             }
         }
-        if t == "message" {
+        if !inherited && t == "message" {
             msg_count += 1;
             if let Some(m) = v.get("message") {
                 if let Some(p) = m.get("provider").and_then(|x| x.as_str()) {
@@ -3709,10 +3880,14 @@ pub fn session_detail(path: &str) -> Result<SessionDetail, String> {
                 }
                 // context size = input + cacheRead of the latest assistant reply
                 if m.get("role").and_then(|x| x.as_str()) == Some("assistant") {
+                    if !saw_assistant {
+                        saw_assistant = true;
+                        initial_request = m.get("usage").and_then(first_request);
+                    }
                     if let Some(u) = m.get("usage") {
                         let input = u.get("input").and_then(|x| x.as_u64()).unwrap_or(0);
                         let cache = u.get("cacheRead").and_then(|x| x.as_u64()).unwrap_or(0);
-                        let total = input + cache;
+                        let total = input.saturating_add(cache);
                         if total > 0 {
                             context_tokens = Some(total);
                         }
@@ -3720,20 +3895,17 @@ pub fn session_detail(path: &str) -> Result<SessionDetail, String> {
                 }
                 if let Some(u) = m.get("usage") {
                     if let Some(tot) = u.get("totalTokens").and_then(|x| x.as_u64()) {
-                        tokens += tot;
+                        tokens = tokens.saturating_add(tot);
                     }
                     if let Some(c) = u.get("cost").and_then(|c| c.get("total")).and_then(|x| x.as_f64()) {
                         cost_total += c;
                     }
                 }
             }
-            if let Some(u) = v.get("usage").and_then(|u| u.get("totalTokens")).and_then(|x| x.as_u64()) {
-                tokens += u;
-            }
         }
-        if t == "compaction" {
-            if let Some(u) = v.get("usage").and_then(|u| u.get("totalTokens")).and_then(|x| x.as_u64()) {
-                tokens += u;
+        if !inherited && (t == "message" || t == "compaction") {
+            if let Some(u) = v.pointer("/usage/totalTokens").and_then(Value::as_u64) {
+                tokens = tokens.saturating_add(u);
             }
         }
         let pid = entry.parent_id.clone();
@@ -3758,12 +3930,20 @@ pub fn session_detail(path: &str) -> Result<SessionDetail, String> {
         active = chain;
     }
 
-    let (_, task_by_uuid, _, _) = subagent_index();
-    let task_id = task_by_uuid.get(&header_id).and_then(|tasks| tasks.first().cloned());
+    if let Some(fork) = &mut fork {
+        fork.inherited_entry_count = fork.inherited_entry_count.min(entries.len());
+    }
+    let task_id = if is_agy {
+        None
+    } else {
+        subagent_index().1.get(&header_id).and_then(|tasks| tasks.last().cloned())
+            .or_else(|| fork.as_ref()?.task_id.strip_prefix("task-").map(str::to_owned))
+    };
     let (mtime, size) = fmetadata(Path::new(path))
         .map(|m| (m.mtime, m.size))
         .unwrap_or((0, 0));
     let stats = Stats {
+        first_request: initial_request,
         token_count: tokens,
         message_count: msg_count,
         model: model.clone(),
@@ -3781,6 +3961,7 @@ pub fn session_detail(path: &str) -> Result<SessionDetail, String> {
         path: path.to_string(),
         engine: if is_agy { Some("agy".to_string()) } else { None },
         task_id,
+        fork,
         stats,
         entries,
         active,
@@ -3981,6 +4162,10 @@ mod switching_tests;
 mod performance_regression_tests;
 
 #[cfg(test)]
+#[path = "sessions/durable_tests.rs"]
+mod durable_viewer;
+
+#[cfg(test)]
 mod nested_lineage_tests {
     use super::*;
 
@@ -4000,6 +4185,8 @@ mod nested_lineage_tests {
             model: None,
             is_subagent,
             task_id: is_subagent.then(|| format!("task-{id}")),
+            task_ids: Vec::new(),
+            fork: None,
             parent_session_id: None,
             parent_session_path: None,
             message_count: 0,
@@ -4174,7 +4361,9 @@ mod nested_lineage_tests {
             let linked = link(raw, &edges);
             assert_eq!(get(&linked, "worker").path, "/fixture/a-worker.jsonl");
             assert!(get(&linked, "worker").parent_session_path.is_none());
+            assert!(get(&linked, "worker").parent_session_id.is_none());
             assert!(get(&linked, "grandchild").parent_session_path.is_none());
+            assert!(get(&linked, "grandchild").parent_session_id.is_none());
         }
     }
 
@@ -4281,7 +4470,7 @@ mod nested_lineage_tests {
         let reload = write_mirror("03_subagent-task-reload.jsonl", "legacy", "independent reload text");
         write_mirror("04_subagent-task-explicit.jsonl", "explicit", TASK);
         write_mirror("05_subagent-task-unselected.jsonl", "unselected", TASK);
-        let (_, tasks, mut mirrors, _) = build_subagent_index(&source);
+        let (_, tasks, mut mirrors, _) = build_subagent_index(&source).index;
         assert_eq!(tasks["legacy"].len(), 3);
         assert_eq!(mirrors["legacy"].len(), 3);
         // Fix fixture order independent of filesystem enumeration. A replaced
@@ -4350,7 +4539,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            agent_log_preamble(&path),
+            agent_log_preamble(&path).parsed,
             (Some("child-session".into()), Some("main-session".into()))
         );
         let _ = fs::remove_file(path);

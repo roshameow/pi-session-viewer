@@ -27,6 +27,7 @@ fn meta(path: &str, running: bool) -> SessionMeta {
     SessionMeta { path: path.into(), id: path.into(), cwd: "/synthetic".into(),
         name: None, first_message: None, last_message: None, created_iso: "".into(),
         created_at: 0, updated_at: 0, model: None, is_subagent: false, task_id: None,
+        task_ids: Vec::new(), fork: None,
         parent_session_id: None, parent_session_path: None, message_count: 0,
         running, sleeping: false, interrupted: false, in_rmux: false,
         rmux_target: None, rmux_attached: false, rmux_dead: false,

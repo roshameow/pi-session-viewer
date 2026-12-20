@@ -110,6 +110,7 @@ enum Mode {
     Block(bool),
     Content(bool),
     Stats,
+    Fork,
     Metadata(bool), // searchable string or scalar, never arbitrary containers
     Bulk(bool),
     Skip(bool), // recursively search only inside arguments
@@ -177,7 +178,7 @@ impl<R: Read> Parser<R> {
                     return Err("JSON nesting exceeds 128".into());
                 }
                 match mode {
-                    Mode::Root | Mode::Message | Mode::Block(_) | Mode::Stats | Mode::Skip(_) => {
+                    Mode::Root | Mode::Message | Mode::Block(_) | Mode::Stats | Mode::Fork | Mode::Skip(_) => {
                         self.object(mode, depth + 1)
                     }
                     _ => {
@@ -246,6 +247,12 @@ impl<R: Read> Parser<R> {
     fn field(&self, mode: Mode, key: &str) -> Mode {
         match mode {
             Mode::Skip(search) => Mode::Skip(search),
+            // Fork provenance only. Never retain paths, cache keys or provider options.
+            Mode::Fork => match key {
+                "version" | "childId" | "taskId" | "sourceSessionId" | "parentSessionId"
+                | "sourceEntryId" | "sourceTaskId" | "inheritedEntryCount" => Mode::Metadata(false),
+                _ => Mode::Skip(false),
+            },
             Mode::Stats => {
                 if key == "cost" {
                     Mode::Stats
@@ -269,6 +276,7 @@ impl<R: Read> Parser<R> {
                     | "truncated" | "stopReason" | "step_index" | "source" | "created_at"
                     | "status" | "truncated_fields" => Mode::Metadata(false),
                     "tool_calls" | "media" => Mode::Content(body),
+                    "subagentFork" if matches!(mode, Mode::Root) => Mode::Fork,
                     "message" if matches!(mode, Mode::Root) => Mode::Message,
                     "usage" | "cost" | "input_tokens" | "output_tokens" | "cache_read_tokens" => Mode::Stats,
                     _ => Mode::Skip(false),

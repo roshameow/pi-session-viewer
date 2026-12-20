@@ -73,6 +73,8 @@ export function HistoryControls({
           <p className="history-controls-scope">{activeBranchLeaf ? <>Selected branch leaf: <code>{activeBranchLeaf}</code></> : "Current branch"} · matching count uses current search/filter; statistics cover this branch, not the whole file.</p>
           <p>{loaded} loaded / {page.matchedEntries} matching entries</p>
           <p>{page.branchEntries} branch entries / {page.totalEntries} file entries</p>
+          {!!page.inheritedEntries && <p>Branch counts include {page.inheritedEntries} inherited entries. {page.inheritedIncluded
+            ? "Inherited matches are shown." : "Inherited history is folded."} Session usage excludes these copies.</p>}
           <p>{page.counters.messages} messages · {page.counters.user} user · {page.counters.assistant} assistant · {page.counters.toolResult} tool results · {page.counters.labeled} labeled</p>
           <p className="history-controls-scope">{page.returnedEntries} entries in last fetched page · {page.payloadBytes} payload bytes · {page.hasMore ? "Older history available" : "No older matching entries"}</p>
           <p className="history-controls-scope">Generation: <code>{page.generation}</code></p>

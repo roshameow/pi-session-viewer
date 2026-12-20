@@ -12,11 +12,11 @@ const scratch = await mkdtemp(path.join(root, 'node_modules/.viewer-adaptation-'
 try {
   const outfile = path.join(scratch, 'components.mjs');
   await build({ stdin: {
-    contents: `export * from './src/components/Thread'; export * from './src/components/ConfigPanel'; export * from './src/components/Sidebar';`,
+    contents: `export * from './src/components/Thread'; export * from './src/components/ConfigPanel'; export * from './src/components/Sidebar'; export * from './src/components/TaskTree'; export * from './src/components/TaskInspector'; export * from './src/taskLinks';`,
     resolveDir: root, loader: 'tsx',
   }, bundle: true, platform: 'node', format: 'esm', outfile,
     external: ['react', 'react-dom', 'react-dom/server'], logLevel: 'silent' });
-  const { buildLiveBlocks, appendLiveEvents, McpCard, Thread, Sidebar } = await import(pathToFileURL(outfile));
+  const { buildLiveBlocks, appendLiveEvents, McpCard, Thread, Sidebar, TaskTree, TaskInspector, resolveWorker, resolveForkSource } = await import(pathToFileURL(outfile));
   const React = await import('react');
   const { renderToStaticMarkup } = await import('react-dom/server');
   const render = (component, props) => renderToStaticMarkup(React.createElement(component, props));
@@ -80,6 +80,34 @@ try {
   assert.doesNotMatch(lineage,/no parent/);
   console.log('PASS nested worker parent label in dedicated subagent section');
 
+  const review={...worker,taskId:'review-1',taskIds:['review-1','review-2']};
+  const fork={sourceSessionId:review.id,sourceTaskId:'task-review-1',parentSessionId:main.id,sourceEntryId:'original',inheritedEntryCount:30};
+  const docs={...worker,fork,id:'docs',taskId:'docs-3',path:'/mock/docs.jsonl',running:true};
+  const mirror={...review,path:'/mock/2026_subagent-task-review-1.jsonl'};
+  const sessions=[main,docs,review,mirror];
+  assert.equal(resolveWorker(sessions,main.id,'task-review-2'),review);
+  assert.equal(resolveForkSource(sessions,fork),review);
+  assert.equal(resolveWorker(sessions,main.id,'review'),undefined,'no substring lookup');
+  assert.equal(resolveWorker(sessions,docs.id,'task-review-1'),undefined,'no foreign parent');
+  assert.equal(resolveWorker([main,mirror],main.id,'task-review-1'),undefined,'no mirror fallback');
+  assert.equal(resolveWorker([main,{...review,parentSessionPath:null}],main.id,'task-review-1'),undefined,'invalid lineage');
+  assert.equal(resolveForkSource([...sessions,{...review,id:'duplicate'}],fork),undefined,'ambiguous alias');
+  assert.equal(resolveForkSource(sessions,{...fork,sourceSessionId:'unrelated'}),undefined,'no ID mismatch');
+  const nested=Array.from({length:12},(_,i)=>({id:'s'+i,parentId:i?'s'+(i-1):null,
+    kind:'scope',status:i===11?'active':'open',title:'Scope '+i,startEntryId:'s'+i}));
+  const leaf={id:'worker:task-docs-3',parentId:'s11',kind:'worker',title:'<script>text</script>',status:'delegated',
+    taskId:'task-docs-3',context:'fork',startEntryId:'delegate',attempts:['task-docs-2','task-docs-3']};
+  const tasksHtml=render(TaskTree,{sessions,tree:{nodes:[...nested,leaf],sessionId:main.id,activeId:'s11',truncated:true},
+    selectedId:leaf.id,onSelect(){}});
+  assert.match(tasksHtml,/aria-level="13"/);assert.match(tasksHtml,/aria-selected="true"/);
+  assert.match(tasksHtml,/Partial tree/);assert.match(tasksHtml,/Live/);assert.match(tasksHtml,/Fork/);
+  assert.doesNotMatch(tasksHtml,/<script>/);
+  const inspector=render(TaskInspector,{node:leaf,worker:docs,workerFor:id=>resolveWorker(sessions,main.id,id),
+    load:()=>{throw Error('SSR performed IPC');},onJump(){},onOpenWorker(){},onClose(){}});
+  assert.match(inspector,/Attempt 1/);assert.match(inspector,/Latest/);assert.match(inspector,/Open worker/);
+  assert.match(inspector,/Loading summary/);
+  console.log('PASS exact activation, source and attempt links, deep logical tree, safe text and read-only inspector controls');
+
   const sidebarProps = {projects:[{key:'mock',cwd:'/mock',sessionCount:3,subagentCount:2,
     updatedAt:0,runningCount:0,rmuxCount:0,termCount:0}],selectedProject:'mock',
     selectedSessionPath:null,finishedAt:{},remoteHosts:[],onSelectProject:()=>{},onSelectSession:()=>{}};
@@ -111,6 +139,6 @@ try {
   assert.doesNotMatch(sidebarSource,/sessions\.(some|find)\(/);
   const sessionSource = await readFile(path.join(root,'src-tauri/src/sessions.rs'),'utf8');
   assert.match(sessionSource,/let parent_calls = legacy_parent_calls\(&out, &parent_by_uuid, \|\|/);
-  assert.match(sessionSource,/m\.is_subagent && !parents\.contains_key\(&m\.id\)/);
+  assert.match(sessionSource,/m\.is_subagent && m\.fork\.is_none\(\) && !parents\.contains_key\(&m\.id\)/);
   console.log('PASS indexed/paged 4000-row Sidebar, selected/duplicate/orphan labels + lazy collector wiring');
 } finally { await rm(scratch,{recursive:true,force:true}); }

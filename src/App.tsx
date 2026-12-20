@@ -7,6 +7,8 @@ import type { PiEvent, Project, RemoteSyncStatus, SessionDetail, SessionMeta, De
 import { Sidebar } from "./components/Sidebar";
 import { Thread, appendLiveEvents, type LiveBlock } from "./components/Thread";
 import { prependDetailPage } from "./threadItems";
+import { useTaskWorkbench } from "./useTaskWorkbench";
+import { resolveForkSource, resolveSession } from "./taskLinks";
 import { Composer } from "./components/Composer";
 import { ConfigPanel } from "./components/ConfigPanel";
 import { DataAccessPanel } from "./components/DataAccessPanel";
@@ -36,6 +38,12 @@ function sameSessions(a: SessionMeta[], b: SessionMeta[]): boolean {
     const y = b[i];
     if (
       x.path !== y.path ||
+      x.id !== y.id ||
+      x.firstMessage !== y.firstMessage ||
+      x.parentSessionId !== y.parentSessionId ||
+      x.taskIds?.length !== y.taskIds?.length ||
+      x.taskIds?.some((id, j) => id !== y.taskIds?.[j]) ||
+      (x.fork !== y.fork && JSON.stringify(x.fork) !== JSON.stringify(y.fork)) ||
       x.updatedAt !== y.updatedAt ||
       x.running !== y.running ||
       x.inRmux !== y.inRmux ||
@@ -259,16 +267,19 @@ export default function App() {
     if (!valid(token) || !token.path || !previous?.page) return;
     if (!entryId && !previous.page.previousCursor) return;
     const intent = ++pageIntentRef.current;
-    const request = entryId
-      ? { ...pageRequestRef.current, query: "", filter: "all" as const, entryId }
+    const request: DetailPageRequest = entryId
+      ? { ...pageRequestRef.current, query: "", filter: "all", entryId }
       : { ...pageRequestRef.current, cursor: previous.page.previousCursor! };
+    // An anchor is a one-shot position. Repeating it overrides the older cursor.
+    if (!entryId) delete request.entryId;
     setPageBusy(true);
     try {
       const d = await sequenceRef.current.request(token, `detail-page:${token.path}:${JSON.stringify(request)}`, () => api.sessionDetailPage(token.path!, request));
       if (!valid(token) || intent !== pageIntentRef.current) return;
       if (d.page?.generation !== previous.page.generation) throw new Error("STALE_DETAIL: generation changed");
       if (entryId) {
-        pageRequestRef.current = { filter: "all", entryId, branchLeafId: request.branchLeafId };
+        pageRequestRef.current = { filter: "all", entryId, branchLeafId: request.branchLeafId,
+          includeInherited: d.page?.inheritedIncluded };
         setPageNotice("Showing the page containing " + entryId + ". Search/filter cleared for this navigation; use Latest to return.");
       }
       const next = entryId ? d : prependDetailPage(previous, d);
@@ -294,7 +305,7 @@ export default function App() {
     return chunk;
   }, [valid]);
 
-  const loadDetail = useCallback(async (s: SessionMeta) => {
+  const loadDetail = useCallback(async (s: SessionMeta, anchor?: string) => {
     const q = sequenceRef.current;
     if (!q.ready || !aliveRef.current) return;
     const changed = q.path !== s.path;
@@ -308,8 +319,24 @@ export default function App() {
       draftRunningRef.current = !!s.running;
       setRunning(!!s.running);
     }
-    return readDetail(q.capture("detail"));
-  }, [readDetail, clearLive, resetPages]);
+    const token = q.capture("detail");
+    if (!anchor) return readDetail(token);
+    // The source may since have taken a different branch. Select the exact
+    // recorded leaf rather than finding similar text on today's active chain.
+    const intent = ++pageIntentRef.current;
+    pageRequestRef.current = { filter: "all", entryId: anchor, branchLeafId: anchor };
+    const target = await readDetail(token);
+    if (valid(token) && intent === pageIntentRef.current) {
+      if (!target) {
+        resetPages();
+        setPageNotice("Source entry unavailable — showing the current branch instead.");
+        return readDetail(token);
+      }
+      if (target.page?.inheritedIncluded) pageRequestRef.current.includeInherited = true;
+      setPageNotice("Viewing the recorded branch at " + anchor + ".");
+    }
+    return target;
+  }, [readDetail, clearLive, resetPages, valid]);
 
   const readRemoteStatus = useCallback(async (token: RequestToken, host: string, cancelled: () => boolean = () => false) => {
     if (cancelled() || !valid(token, true)) return;
@@ -700,6 +727,26 @@ export default function App() {
     valid(draftTarget) && draftTarget.source === null && sourceRef.current === null &&
     activePathRef.current === draftTarget.path && detailRef.current?.path === draftTarget.path,
     [valid, draftTarget.sourceEpoch, draftTarget.projectEpoch, draftTarget.detailEpoch, draftTarget.source, draftTarget.path]);
+  const detailGeneration = detail?.page?.generation;
+  const taskBranch = detail?.page?.branchLeafId;
+  const validTaskPath = useCallback((path: string) =>
+    valid(draftTarget) && draftTarget.path === detailRef.current?.path && sessionPathsRef.current.has(path) &&
+    detailGeneration === detailRef.current?.page?.generation && taskBranch === detailRef.current?.page?.branchLeafId,
+    [valid, draftTarget.detailEpoch, draftTarget.path, detailGeneration, taskBranch]);
+  const openLinkedSession = useCallback((target: SessionMeta, anchor?: string) => {
+    if (!validTaskPath(target.path)) return;
+    setShowConfig(false);
+    void loadDetail(target, anchor);
+  }, [validTaskPath, loadDetail]);
+  const tasks = useTaskWorkbench({ client: api, epoch: draftTarget.detailEpoch, sessions,
+    detail: showConfig || sourcePending ? null : detail, valid: validTaskPath,
+    open: openLinkedSession, jump: navigateDetail });
+  const selectedRow = detail && resolveSession(sessions, detail.id);
+  const forkSource = detail?.fork && selectedRow?.parentSessionPath &&
+    selectedRow.parentSessionId === detail.fork.parentSessionId
+    ? resolveForkSource(sessions, detail.fork) : undefined;
+  const parentId = selectedRow ? selectedRow.parentSessionId : detail?.fork?.parentSessionId;
+  const parentSession = parentId && selectedRow?.parentSessionPath ? resolveSession(sessions, parentId) : undefined;
   const canInsertDataDraft = valid(draftTarget) && !sourcePending &&
     remoteHost === null && sourceRef.current === null && draftTarget.source === null &&
     !!detail && detail.path === draftTarget.path && !draftRunningRef.current;
@@ -764,6 +811,8 @@ export default function App() {
         sessions={sessions}
         selectedProject={selectedProject}
         selectedSessionPath={detail?.path ?? null}
+        taskPanel={tasks.taskPanel}
+        onTasksChange={tasks.onTasksChange}
         loadingSessions={loadingSessions}
         onSelectProject={selectProject}
         onSelectSession={selectSession}
@@ -815,7 +864,12 @@ export default function App() {
             ready={sequenceRef.current.ready && !sourcePending} validate={validateConfigSource} />
         ) : detail ? (
           <>
+            {tasks.inspector}
             <Thread key={`${sequenceRef.current.capture("detail").sourceEpoch}:${detail.path}`} detail={detail} liveBlocks={liveBlocks} running={running}
+              onOpenSource={forkSource ? () => openLinkedSession(forkSource, detail.fork?.sourceEntryId ?? undefined) : undefined}
+              onOpenParent={parentSession && selectedRow?.parentSessionPath === parentSession.path ? () => openLinkedSession(parentSession) : undefined}
+              parentId={parentId}
+              sourceTitle={forkSource && sessionTitle(forkSource.path)}
               localFilesAllowed={remoteHost === null && sourceRef.current === null && sequenceRef.current.ready && !sourcePending}
               canOpenLocalFile={canOpenLocalFile}
               pageBusy={pageBusy} pageNotice={pageNotice} pageRequest={pageRequestRef.current}

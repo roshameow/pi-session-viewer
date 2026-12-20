@@ -474,6 +474,8 @@ fn build_agy_sessions(
             } else {
                 Some(s.agent_name.clone())
             },
+            task_ids: Vec::new(),
+            fork: None,
             parent_session_id: if is_subagent {
                 Some(s.parent_conversation_id.clone())
             } else {

@@ -39,6 +39,68 @@ export interface Project {
   termCount: number;
 }
 
+export interface ForkInfo {
+  taskId: string;
+  parentSessionId: string;
+  sourceSessionId: string;
+  sourceEntryId?: string | null;
+  sourceTaskId?: string | null;
+  inheritedEntryCount: number;
+}
+
+export interface TaskNode {
+  id: string;
+  parentId: string | null;
+  kind: "scope" | "worker";
+  title: string;
+  status: "active" | "open" | "closed" | "delegated";
+  summary?: string | null;
+  startEntryId: string;
+  endEntryId?: string | null;
+  taskId?: string | null;
+  agent?: string | null;
+  context?: "fork" | "clean" | null;
+  attempts?: string[];
+}
+
+export interface TaskTreeData {
+  sessionId: string;
+  generation: string;
+  activeId: string | null;
+  truncated: boolean;
+  nodes: TaskNode[];
+}
+
+export interface TaskOwner {
+  path: string;
+  generation: string;
+  branchLeafId?: string;
+}
+
+export interface RecallOptions {
+  generation?: string;
+  view: "summary" | "history" | "files" | "decisions" | "evidence";
+  offset?: number;
+  limit?: number;
+  query?: string;
+  taskId?: string;
+}
+
+export interface RecallRequest extends RecallOptions {
+  sessionId: string;
+  branchLeafId?: string;
+  nodeId?: string;
+  parentSessionId?: string;
+}
+
+export interface RecallPage {
+  sessionId: string;
+  generation: string;
+  rows: { entryId: string; label: string; text: string }[];
+  nextOffset: number | null;
+  truncated: boolean;
+}
+
 export interface SessionMeta {
   path: string;
   id: string;
@@ -52,6 +114,8 @@ export interface SessionMeta {
   model: string | null;
   isSubagent: boolean;
   taskId: string | null;
+  taskIds?: string[];
+  fork?: ForkInfo | null;
   parentSessionId: string | null;
   parentSessionPath: string | null;
   messageCount: number;
@@ -94,6 +158,7 @@ export interface Entry {
 }
 
 export interface Stats {
+  firstRequest?: { input: number; cacheRead: number; cacheWrite: number } | null;
   tokenCount: number;
   messageCount: number;
   model: string | null;
@@ -112,6 +177,7 @@ export interface DetailPageRequest {
   filter?: "default" | "all" | "user-only" | "no-tools" | "labeled-only";
   entryId?: string;
   branchLeafId?: string;
+  includeInherited?: boolean;
 }
 
 export interface DetailPage {
@@ -119,6 +185,11 @@ export interface DetailPage {
   previousCursor: string | null;
   totalEntries: number;
   branchEntries: number;
+  branchLeafId?: string | null;
+  inheritedEntries?: number;
+  inheritedReturned?: number;
+  inheritedIncluded?: boolean;
+  inheritedLeafId?: string | null;
   matchedEntries: number;
   returnedEntries: number;
   hasMore: boolean;
@@ -148,6 +219,7 @@ export interface SessionDetail {
   path: string;
   engine?: string | null;
   taskId: string | null;
+  fork?: ForkInfo | null;
   stats: Stats;
   entries: Entry[];
   active: number[];

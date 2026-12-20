@@ -4,6 +4,18 @@ Pi coding agent 的桌面端(Tauri v2 + React):浏览全部会话、查看对话
 
 GitHub: https://github.com/roshameow/pi-session-viewer
 
+## 0.1.18 — Durable v1 task inspection (pi-subagent-durable 0.2.0)
+
+- `sessions.rs` resolves the real header after a sync preamble. The v1 header supplies provenance, never a filesystem path or a cache key for the frontend. List rows carry a bounded set of attempt aliases (up to 64). Canonical files win over mirrors. The Tasks and Source links only resolve against the currently validated project inventory.
+- `session_detail.rs` counts the contiguous prefix specified by `subagentFork.inheritedEntryCount` in file order **before** branch selection/filtering. Stats cover newly recorded file usage; history counters describe the selected branch, including copied messages. Normal pages omit the prefix unless `includeInherited`, a search or an explicit inherited anchor requests it. Cursors bind that mode. First-request share is `cacheRead / (input + cacheRead + cacheWrite)`, not an estimated saving. No prefix rewriting or new export format.
+- `session_task_tree` replays the selected branch's `subagent-tree-v1` events on demand, not the currently mounted rows. `session_task_recall` takes a scope in the same generation or a worker attempt with a matching controller branch, session IDs and `subagent-run-v1` / `subagent-end-v1` markers. The read-only wrappers in `task_api.rs` enforce the current session root. Both IPC replies are byte bounded (256 KiB). Partial trees keep ancestors and signal truncation; recall refuses incomplete marker scans. Excerpts omit edited targets, hidden blocks, thinking and recognizable secrets. This conservative text screen is **not** a guarantee that arbitrary prose is safe to share.
+- Local smoke: `npm run demo` uses only synthetic data. Offline tests: `npm run test:detail`, `npm run test:adaptation`, `node scripts/test-sidebar-paging.mjs`. For Rust use the narrow filters below, not the entire suite (which contains live smoke tests).
+
+```sh
+CARGO_BUILD_JOBS=1 PATH="$HOME/.cargo/bin:$PATH" cargo test --offline --locked --manifest-path src-tauri/Cargo.toml --lib -- \
+  sessions::detail:: sessions::durable_viewer:: sessions::nested_lineage_tests:: task_api:: --test-threads=1
+```
+
 ## 功能
 
 - 📁 **项目分组**:按工作目录列出所有会话（Pi 会话 `~/.pi/agent/sessions/` 及 Antigravity 会话 `~/.gemini/antigravity-cli/`）

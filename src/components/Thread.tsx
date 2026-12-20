@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ContentBlock, Entry, SessionDetail, DetailPageRequest, EntryBodyChunk } from "../types";
 import { LocalFileLinkContext, MemoMarkdown } from "./Markdown";
 import { HistoryControls } from "./HistoryControls";
+import { WorkerContext } from "./WorkerContext";
 import { buildThreadItems } from "../threadItems";
 import { api } from "../api";
 import "./FullBodyView.css";
@@ -259,6 +260,10 @@ export function Thread({
   preview = false,
   localFilesAllowed = false,
   canOpenLocalFile,
+  onOpenSource,
+  onOpenParent,
+  parentId,
+  sourceTitle,
   pageBusy = false,
   pageNotice,
   pageRequest,
@@ -273,6 +278,10 @@ export function Thread({
   preview?: boolean;
   localFilesAllowed?: boolean;
   canOpenLocalFile?: () => boolean;
+  onOpenSource?: () => void;
+  onOpenParent?: () => void;
+  parentId?: string | null;
+  sourceTitle?: string;
   pageBusy?: boolean;
   pageNotice?: string | null;
   pageRequest?: DetailPageRequest;
@@ -292,7 +301,9 @@ export function Thread({
   const bottomRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const [autoScroll, setAutoScroll] = useState(true);
-  const [filter, setFilter] = useState<FilterMode>("default");
+  // A direct source jump mounts a fresh Thread on an all-entries anchor.
+  // Do not issue a second default query before the synchronizing effect runs.
+  const [filter, setFilter] = useState<FilterMode>(pageRequest?.filter ?? "default");
   // The native path loads bounded server pages. A local/demo full detail also
   // keeps a DOM window; additional server pages are fetched only on demand.
   const [windowSize, setWindowSize] = useState(150);
@@ -300,9 +311,13 @@ export function Thread({
   const rafRef = useRef(0);
   const prevScrollHeight = useRef(0);
   const [expanding, setExpanding] = useState(false);
-  const [search, setSearch] = useState("");
-  const [debouncedSearch, setDebouncedSearch] = useState("");
-  const [branchLeaf, setBranchLeaf] = useState("");
+  const [search, setSearch] = useState(pageRequest?.query ?? "");
+  const [debouncedSearch, setDebouncedSearch] = useState(pageRequest?.query ?? "");
+  const [branchLeaf, setBranchLeaf] = useState(pageRequest?.branchLeafId ?? "");
+  const [showPrefix, setShowPrefix] = useState(false);
+  const focusEntry = useRef<HTMLDivElement>(null);
+  const focusedId = pageRequest?.entryId;
+  const prefixFlag = pageRequest?.includeInherited ? { includeInherited: true } : {};
   const lastPageRequest = useRef(pageRequest);
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(search), 300);
@@ -324,7 +339,7 @@ export function Thread({
     }
     if (!detail.page || !onQuery) return;
     if (debouncedSearch === (pageRequest?.query ?? "") && filter === (pageRequest?.filter ?? "default")) return;
-    void onQuery({ query: debouncedSearch, filter, branchLeafId: pageRequest?.branchLeafId });
+    void onQuery({ query: debouncedSearch, filter, branchLeafId: pageRequest?.branchLeafId, ...prefixFlag });
   }, [debouncedSearch, filter, detail.page != null, onQuery, pageRequest]);
   const [exporting, setExporting] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
@@ -400,7 +415,19 @@ export function Thread({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const renderItems = useMemo(() => buildThreadItems(detail, filter, debouncedSearch), [detail, filter, debouncedSearch]);
+  const searching = !!debouncedSearch.trim();
+  const prefixOpen = detail.page ? !!detail.page.inheritedIncluded : showPrefix || searching;
+  const inheritedIds = useMemo(() => new Set(detail.fork
+    ? detail.entries.slice(0, detail.page ? (detail.page.inheritedReturned ?? 0) : detail.fork.inheritedEntryCount).map(e => e.id)
+    : []), [detail]);
+  const renderItems = useMemo(() => buildThreadItems(detail, filter, debouncedSearch, prefixOpen, focusedId),
+    [detail, filter, debouncedSearch, prefixOpen, focusedId]);
+  const boundaryId = detail.page?.inheritedLeafId;
+  const togglePrefix = () => {
+    if (detail.page && onQuery) {
+      void onQuery({ query: search, filter, branchLeafId: pageRequest?.branchLeafId, includeInherited: !prefixOpen });
+    } else setShowPrefix(v => !v);
+  };
 
   const offPagePeers = useMemo(() => {
     const ids = new Set(detail.entries.map(e => e.id));
@@ -452,6 +479,12 @@ export function Thread({
     }
   }, [renderItems.items.length, liveBlocks, autoScroll]);
 
+  useEffect(() => {
+    if (focusedId && focusEntry.current) {
+      focusEntry.current.scrollIntoView({ block: "nearest" });
+    }
+  }, [focusedId, detail.path, detail.page?.generation]);
+
   useEffect(() => () => {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
   }, []);
@@ -479,7 +512,7 @@ export function Thread({
                   {detail.stats.model ?? "pi session"}
                 </div>
                 <div className="session-head-meta">
-                  {detail.stats.messageCount} messages · {fmtTokens(detail.stats.tokenCount)} · $
+                  {detail.fork ? "New usage · " : ""}{detail.stats.messageCount} messages · {fmtTokens(detail.stats.tokenCount)} · $
                   {detail.stats.costTotal.toFixed(4)} · {detail.cwd}
                 </div>
                 <div className="session-head-meta">
@@ -536,6 +569,11 @@ export function Thread({
                 </button>
               </div>}
             </div>
+            {(detail.fork || detail.taskId || parentId) && <WorkerContext detail={detail}
+              onOpenSource={onOpenSource} onOpenParent={onOpenParent} parentId={parentId} sourceTitle={sourceTitle}
+              expanded={prefixOpen} busy={pageBusy} searching={searching} onToggle={togglePrefix}
+              onBoundary={prefixOpen && !searching && !inheritedIds.size && boundaryId && onLoadEntry
+                ? () => void onLoadEntry(boundaryId) : undefined} />}
             {exportMsg && <div className="export-msg">{exportMsg}</div>}
           </div>
           <div className="thread-search-row">
@@ -564,12 +602,16 @@ export function Thread({
               page={detail.page} loaded={detail.active.length} busy={pageBusy} notice={pageNotice}
               branchLeaf={branchLeaf} activeBranchLeaf={pageRequest?.branchLeafId}
               onBranchLeafChange={setBranchLeaf}
-              onLatest={() => void onQuery?.({ query: search, filter, branchLeafId: pageRequest?.branchLeafId })}
-              onViewBranch={() => void onQuery?.({ query: search, filter, branchLeafId: branchLeaf || undefined })}
+              onLatest={() => void onQuery?.({ query: search, filter, branchLeafId: pageRequest?.branchLeafId, ...prefixFlag })}
+              onViewBranch={() => void onQuery?.({ query: search, filter, branchLeafId: branchLeaf || undefined, ...prefixFlag })}
               disabled={!onQuery}
             />}
           </div>
           <div className="filter-bar" title="Ctrl+O cycles modes">
+            {pageRequest?.branchLeafId && onQuery && (
+              <button type="button" className="filter-btn" disabled={pageBusy}
+                onClick={() => void onQuery({ filter: "default" })}>↩ Current branch</button>
+            )}
             {FILTER_CYCLE.map((m) => (
               <button
                 key={m}
@@ -589,8 +631,14 @@ export function Thread({
               {pageBusy ? "Loading…" : "↑ Load earlier messages"}
             </button>
           )}
-          {visibleItems.map(({ entry, inlineResults }) => (
-            <div key={entry.id} data-entry-id={entry.id}>
+          {visibleItems.map(({ entry, inlineResults }, i) => (
+            <div key={entry.id} data-entry-id={entry.id}
+              data-inherited={inheritedIds.has(entry.id) || undefined}
+              ref={focusedId === entry.id ? focusEntry : undefined}
+              className={focusedId === entry.id ? "entry-focus" : undefined}>
+              {i > 0 && inheritedIds.has(visibleItems[i - 1].entry.id) && !inheritedIds.has(entry.id) &&
+                <div className="fork-boundary">Fork point · Worker history</div>}
+              {i === 0 && inheritedIds.has(entry.id) && <div className="fork-boundary">Inherited context · Not billed here</div>}
               <MemoEntryView entry={entry} inlineResults={inlineResults} hideToolOutput={renderItems.hideToolOutput} />
               {entry.bodyRef?.preview && <FullBodyView key={entry.bodyRef.generation + ":" + entry.id} entry={entry} onBodyChunk={onBodyChunk} />}
               {offPagePeers.get(entry.id)?.map(peer => <button key={peer.id} className="load-earlier" disabled={pageBusy}
@@ -760,6 +808,8 @@ const MemoEntryView = React.memo(function EntryView({
           🌿 Branch summary{entry.summary && <p>{entry.summary}</p>}
         </div>
       );
+    case "custom":
+      return <div className="meta-line">{entry.name || "Extension event"} · {entry.id}<TimeStamp ts={entry.ts} /></div>;
     case "session_info":
       return entry.name ? (
         <div className="meta-line name-line">📌 <b>{entry.name}</b></div>

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Channel } from "@tauri-apps/api/core";
-import type { PiEvent, Project, RunningSession, SessionDetail, SessionMeta, ConfigView, SkillDocument, RemoteSyncStatus, DetailPageRequest, EntryBodyChunk, AuthorizedDirectory, AuthorizedDirectoryPage, ImportedDataFile } from "./types";
+import type { TaskTreeData, TaskOwner, RecallRequest, RecallPage, PiEvent, Project, RunningSession, SessionDetail, SessionMeta, ConfigView, SkillDocument, RemoteSyncStatus, DetailPageRequest, EntryBodyChunk, AuthorizedDirectory, AuthorizedDirectoryPage, ImportedDataFile } from "./types";
 
 export const api = {
   listAuthorizedDirectories: () => invoke<AuthorizedDirectory[]>("list_authorized_directories"),
@@ -15,6 +15,10 @@ export const api = {
   listProjects: () => invoke<Project[]>("list_projects"),
   listSessions: (projectKey: string) => invoke<SessionMeta[]>("list_sessions", { projectKey }),
   sessionDetailPage: (path: string, request: DetailPageRequest = {}) => invoke<SessionDetail>("session_detail_page", { path, request }),
+  sessionTaskTree: (owner: TaskOwner) =>
+    invoke<TaskTreeData>("session_task_tree", { ...owner }),
+  sessionTaskRecall: (path: string, request: RecallRequest, owner?: TaskOwner) =>
+    invoke<RecallPage>("session_task_recall", { path, request, owner }),
   sessionEntryBody: (path: string, generation: string, entryId: string, offset = 0, recordOffset?: number) =>
     invoke<EntryBodyChunk>("session_entry_body", { path, generation, entryId, recordOffset, offset, maxBytes: 65536 }),
   sessionDetail: (path: string) => invoke<SessionDetail>("session_detail", { path }),

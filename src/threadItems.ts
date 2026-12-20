@@ -18,9 +18,16 @@ export function entryText(e: Entry): string {
 // Two indexed passes, O(entries + calls + pairs). No per-result indexOf or
 // forward scans. Bounded responses have already been searched/filtered across
 // the entire branch by the backend; previews must never be re-filtered locally.
-export function buildThreadItems(detail: SessionDetail, filter: ThreadFilter, query: string) {
-  const active = detail.active.map(i => detail.entries[i]);
+export function buildThreadItems(detail: SessionDetail, filter: ThreadFilter, query: string,
+  includeInherited = false, focusId?: string) {
   const q = query.trim().toLowerCase();
+  // Paged responses are already filtered. For a full (legacy/demo) detail,
+  // prefix order is physical JSONL order, not the position in a filtered view.
+  const prefix = detail.fork?.inheritedEntryCount ?? 0;
+  const active = detail.active.flatMap(i => {
+    const entry = detail.entries[i];
+    return !detail.page && i < prefix && !includeInherited && !q && entry.id !== focusId ? [] : [entry];
+  });
   const labels = new Set(detail.entries.filter(e => e.kind === "label" && e.name).map(e => e.name));
   const passes = (e: Entry) => {
     if (detail.page) return true;
@@ -44,7 +51,7 @@ export function buildThreadItems(detail: SessionDetail, filter: ThreadFilter, qu
     const call = byId.get(callEntryId), result = byId.get(resultEntryId);
     // Leave previews as standalone rows so their explicit full-body control
     // cannot disappear inside a collapsed/filtered tool output.
-    if (!call || !result || result.bodyRef?.preview || !eligible.has(call.id) || !eligible.has(result.id)) return;
+    if (!call || !result || result.id === focusId || result.bodyRef?.preview || !eligible.has(call.id) || !eligible.has(result.id)) return;
     // A byte-budget preview may have no call block at all. Never hide a result
     // under an assistant that cannot render that specific tool row.
     if (!result.toolCallId || !callIdsByEntry.get(call.id)?.has(result.toolCallId)) return;
@@ -89,5 +96,7 @@ export function prependDetailPage(previous: SessionDetail, older: SessionDetail)
   const ids = [...older.active.map(i => older.entries[i].id), ...previous.active.map(i => previous.entries[i].id)];
   const active = [...new Set(ids)].map(id => index.get(id)!);
   const pairs = new Map([...older.page.toolPairs, ...previous.page.toolPairs].map(p => [JSON.stringify(p), p]));
-  return { ...previous, entries, active, page: { ...older.page, toolPairs: [...pairs.values()] } };
+  const inheritedReturned = (previous.page.inheritedReturned ?? 0) +
+    older.entries.slice(0, older.page.inheritedReturned ?? 0).filter(e => !existing.has(e.id)).length;
+  return { ...previous, entries, active, page: { ...older.page, inheritedReturned, toolPairs: [...pairs.values()] } };
 }

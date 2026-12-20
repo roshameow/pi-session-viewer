@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.18 — 2026-12-20
+
+- Add an on-demand, read-only Tasks view for `pi-subagent-durable` 0.2.0 (v1 session records). Replay the selected branch, preserve reopened intervals and worker attempts, and inspect bounded excerpts with entry jumps.
+- Distinguish fork sources from dispatch parents, recover real sync worker identities and assignment titles, fold copied history, and exclude inherited usage from session totals. Show first-request prompt cache reads separately. Extend the synthetic demo.
 
 - Enable local file opening and Finder reveal for AGY transcripts. Validate the transcript in the configured AGY root and resolve relative links using the indexed workspace, then use the same opener as Pi.
 - Make macOS Attach/Open TUI open a fresh tab like ⌘T in the existing window. Verify the visible tab group and address only the new TTY, including when macOS gives the tab its own AppleScript window ID. Never reuse an existing shell or fall back to a separate window.

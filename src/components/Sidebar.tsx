@@ -47,7 +47,7 @@ function SessionItem({
   subsCollapsed?: boolean;
   onToggleSubs?: () => void;
 }) {
-  const title = s.name || s.firstMessage || "(empty)";
+  const title = s.name || s.firstMessage || s.fork?.taskId || "(empty)";
   const status: "running" | "sleeping" | "interrupted" | "finished" = s.running
     ? "running"
     : s.isSubagent
@@ -85,6 +85,7 @@ function SessionItem({
     >
       <div className="session-item-line1">
         <span className="session-title">{title}</span>
+        {s.fork && <span className="runtime-chip fork-chip" title={`Inherited from ${s.fork.sourceSessionId} · ${s.fork.inheritedEntryCount} entries`}>Fork</span>}
         {s.engine === "agy" && <span className="engine-chip agy" title="Antigravity session">agy</span>}
       </div>
       <div className="session-item-line2">
@@ -158,6 +159,8 @@ export const Sidebar = React.memo(function Sidebar({
   sessions,
   selectedProject,
   selectedSessionPath,
+  taskPanel,
+  onTasksChange,
   loadingSessions,
   onSelectProject,
   onSelectSession,
@@ -181,6 +184,8 @@ export const Sidebar = React.memo(function Sidebar({
   sessions: SessionMeta[];
   selectedProject: string | null;
   selectedSessionPath: string | null;
+  taskPanel?: React.ReactNode;
+  onTasksChange?: (show: boolean) => void;
   loadingSessions: boolean;
   onSelectProject: (p: Project) => void;
   onSelectSession: (s: SessionMeta) => void;
@@ -534,8 +539,16 @@ export const Sidebar = React.memo(function Sidebar({
         )}
       </div>
 
-      {/* sessions of selected project */}
-      {selectedProject && (
+      {/* Tasks are read lazily and scoped to the currently selected Pi branch. */}
+      {selectedProject && onTasksChange && (
+        <div className="sidebar-mode" role="group" aria-label="Browse project">
+          <button type="button" aria-pressed={!taskPanel} onClick={() => onTasksChange(false)}>Sessions</button>
+          <button type="button" aria-pressed={!!taskPanel} title="Logical tasks in the selected session"
+            onClick={() => onTasksChange(true)}>Tasks</button>
+        </div>
+      )}
+      {selectedProject && taskPanel && <div className="session-list task-panel">{taskPanel}</div>}
+      {selectedProject && !taskPanel && (
         <div className="session-list">
           <input
             className="session-search"

@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::json;
 use std::io::Write;
+#[path = "session_fork_tests.rs"]
+mod fork_tests;
 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 struct Fixture(PathBuf);
 impl Fixture {

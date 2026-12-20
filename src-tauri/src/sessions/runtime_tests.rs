@@ -27,6 +27,8 @@ fn session(engine: &str) -> SessionMeta {
         model: Some("synthetic-model".into()),
         is_subagent: false,
         task_id: None,
+        task_ids: Vec::new(),
+        fork: None,
         parent_session_id: None,
         parent_session_path: None,
         message_count: 3,

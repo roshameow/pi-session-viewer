@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "detail_json.rs"]
 mod json;
+#[path = "task_index.rs"]
+pub mod tasks;
 const INDEX_BYTES: usize = 16 * 1024 * 1024;
 const PARSED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BYTES: usize = 256 * 1024;
@@ -48,6 +50,12 @@ pub struct PageMeta {
     pub previous_cursor: Option<String>,
     pub total_entries: usize,
     pub branch_entries: usize,
+    pub branch_leaf_id: Option<String>,
+    // Counts are branch-local, even when a page is filtered or byte-limited.
+    pub inherited_entries: usize,
+    pub inherited_returned: usize,
+    pub inherited_included: bool,
+    pub inherited_leaf_id: Option<String>,
     pub matched_entries: usize,
     pub returned_entries: usize,
     pub has_more: bool,
@@ -67,6 +75,7 @@ pub struct DetailPageRequest {
     pub filter: Option<String>,
     pub entry_id: Option<String>,
     pub branch_leaf_id: Option<String>,
+    pub include_inherited: Option<bool>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +97,8 @@ struct Cursor {
     query: String,
     filter: String,
     leaf: Option<String>,
+    #[serde(default)]
+    include_inherited: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -148,6 +159,7 @@ struct Index {
     cwd: String,
     created: String,
     task_id: Option<String>,
+    fork: Option<super::ForkInfo>,
     stats: Stats,
     records: Vec<Record>,
     by_id: HashMap<String, usize>,
@@ -207,7 +219,7 @@ fn indices() -> &'static Mutex<IndexCache> {
 fn parsed() -> &'static Mutex<ParsedCache> {
     PARSED_CACHE.get_or_init(|| Mutex::new(ByteCache::new(PARSED_BYTES)))
 }
-fn current_generation(path: &str) -> Result<String, String> {
+pub(crate) fn current_generation(path: &str) -> Result<String, String> {
     let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
     Ok(generation(&path, &Fingerprint::path(&path)?))
 }
@@ -276,7 +288,9 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
         cwd: String::new(),
         created: String::new(),
         task_id: None,
+        fork: None,
         stats: Stats {
+            first_request: None,
             token_count: 0,
             message_count: 0,
             model: None,
@@ -306,6 +320,7 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
     let mut offset = 0u64;
     let mut start = 0u64;
     let mut non_whitespace = false;
+    let mut saw_assistant = false;
     // Locate record boundaries without ever growing a line buffer. The second
     // descriptor projects each record directly from a bounded buffered reader.
     loop {
@@ -342,10 +357,29 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
                     ix.id = str_field(&v, "id");
                     ix.cwd = str_field(&v, "cwd");
                     ix.created = str_field(&v, "timestamp");
+                    // A sync capture can have a synthetic preamble before the true header.
+                    if !is_agy && ix.records.is_empty() {
+                        ix.fork = super::parse_fork(&v);
+                    }
                 } else if let Some(mut meta) = super::parse_entry(&kind, &v) {
+                    let n = ix.records.len();
+                    let inherited = ix.fork.as_mut().is_some_and(|f| f.inherited(n, &kind));
+                    match kind.as_str() {
+                        "custom" => {
+                            meta.name = v
+                                .get("customType")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        }
+                        "context_edit" => {
+                            meta.name = v.get("targetId").and_then(Value::as_str).map(str::to_owned)
+                        }
+                        _ => {}
+                    }
                     if crate::agy_history::is_step(&kind, &v) {
                         crate::agy_history::link_previous(
-                            &mut meta, ix.records.last().map(|record| &record.meta),
+                            &mut meta,
+                            ix.records.last().map(|record| &record.meta),
                         );
                     }
                     if is_agy {
@@ -375,7 +409,7 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
                             ix.stats.context_tokens = Some(in_tokens + cache_tokens);
                         }
                     }
-                    if meta.model.is_some() {
+                    if !inherited && meta.model.is_some() {
                         ix.stats.model = meta.model.clone();
                     }
                     if kind == "model_change" {
@@ -388,8 +422,13 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
                             .and_then(Value::as_str)
                             .map(str::to_owned);
                     }
-                    if kind == "message" {
+                    if !inherited && kind == "message" {
                         ix.stats.message_count += 1;
+                        if !saw_assistant && meta.role.as_deref() == Some("assistant") {
+                            saw_assistant = true;
+                            ix.stats.first_request =
+                                v.pointer("/message/usage").and_then(super::first_request);
+                        }
                         if let Some(m) = v.get("message") {
                             if let Some(p) = m.get("provider").and_then(Value::as_str) {
                                 ix.stats.provider = Some(p.into());
@@ -412,7 +451,7 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
                             }
                         }
                     }
-                    if kind == "message" || kind == "compaction" {
+                    if !inherited && (kind == "message" || kind == "compaction") {
                         ix.stats.token_count = ix.stats.token_count.saturating_add(
                             v.get("usage")
                                 .map(|u| u64_field(u, "totalTokens"))
@@ -433,7 +472,6 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
                             ix.labels.insert(target.clone());
                         }
                     }
-                    let n = ix.records.len();
                     ix.by_id.insert(meta.id.clone(), n);
                     ix.records.push(Record {
                         offset: start,
@@ -458,24 +496,36 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
     }
     #[cfg(not(test))]
     {
-        ix.task_id = super::subagent_index()
-            .1
-            .get(&ix.id)
-            .and_then(|t| t.first().cloned());
+        if !is_agy {
+            ix.task_id = super::subagent_index()
+                .1
+                .get(&ix.id)
+                .and_then(|t| t.last().cloned());
+        }
         ix.stats.context_limit = ix
             .stats
             .model
             .as_deref()
             .and_then(super::model_context_window);
     }
-    #[cfg(test)]
-    {
-        ix.task_id = None;
+    if let Some(fork) = &mut ix.fork {
+        fork.inherited_entry_count = fork.inherited_entry_count.min(ix.records.len());
+        if ix.task_id.is_none() {
+            ix.task_id = fork.task_id.strip_prefix("task-").map(str::to_owned);
+        }
     }
     // Account capacities and duplicated map keys, not just record count.
     ix.bytes = 16 * 1024
         + std::mem::size_of::<Index>()
         + ix.path.as_os_str().len()
+        + ix.fork.as_ref().map_or(0, |f| {
+            f.task_id.capacity()
+                + f.parent_session_id.capacity()
+                + f.source_session_id.capacity()
+                + f.source_task_id.as_ref().map_or(0, String::capacity)
+                + f.source_entry_id.as_ref().map_or(0, String::capacity)
+        })
+        + ix.task_id.as_ref().map_or(0, String::capacity)
         + ix.id.capacity()
         + ix.cwd.capacity()
         + ix.created.capacity()
@@ -580,6 +630,9 @@ fn entry(ix: &Index, file: &mut File, n: usize) -> Result<Arc<Entry>, String> {
     // Parent linkage can be reader-derived (AGY's real previous record), not
     // present in the raw body. Keep page entries consistent with the index.
     e.parent_id = r.meta.parent_id.clone();
+    if e.kind == "custom" {
+        e.name = r.meta.name.clone();
+    }
     if e.tool_call_id.is_none() {
         e.tool_call_id = r.meta.tool_call_id.clone();
     }
@@ -674,11 +727,21 @@ pub fn page(path: &str, request: DetailPageRequest) -> Result<SessionDetail, Str
         return Err("Unknown detail filter".into());
     }
     let chain = branch(&ix, request.branch_leaf_id.as_deref())?;
+    let prefix = ix.fork.as_ref().map_or(0, |f| f.inherited_entry_count);
+    let inherited_entries = chain.iter().take_while(|&&i| i < prefix).count();
+    let inherited_included = prefix > 0
+        && (request.include_inherited == Some(true)
+            || !query.is_empty()
+            || request
+                .entry_id
+                .as_ref()
+                .and_then(|id| ix.by_id.get(id))
+                .is_some_and(|&i| i < prefix));
     let mut counters = Counters::default();
     let mut matches = Vec::new();
     let mut calls: HashMap<String, usize> = HashMap::new();
     let mut pairs: Vec<(usize, usize, String)> = Vec::new();
-    for &n in &chain {
+    for (position, &n) in chain.iter().enumerate() {
         let r = &ix.records[n];
         let e = &r.meta;
         let labeled = ix.labels.contains(&e.id);
@@ -693,6 +756,13 @@ pub fn page(path: &str, request: DetailPageRequest) -> Result<SessionDetail, Str
         }
         if labeled {
             counters.labeled += 1;
+        }
+        if n < prefix && !inherited_included {
+            continue;
+        }
+        if inherited_entries > 0 && position == inherited_entries {
+            // A worker can reuse a tool-call ID from the copied conversation.
+            calls.clear();
         }
         for c in &e.content {
             if let ContentBlock::ToolCall { id, .. } = c {
@@ -720,6 +790,7 @@ pub fn page(path: &str, request: DetailPageRequest) -> Result<SessionDetail, Str
         if c.query != query
             || c.filter != filter
             || c.leaf != request.branch_leaf_id
+            || c.include_inherited != inherited_included
             || c.end > matches.len()
         {
             return Err("Cursor does not match query/filter/branch".into());
@@ -740,6 +811,13 @@ pub fn page(path: &str, request: DetailPageRequest) -> Result<SessionDetail, Str
             previous_cursor: None,
             total_entries: ix.records.len(),
             branch_entries: chain.len(),
+            branch_leaf_id: request.branch_leaf_id.clone(),
+            inherited_entries,
+            inherited_returned: 0,
+            inherited_included,
+            inherited_leaf_id: inherited_entries
+                .checked_sub(1)
+                .map(|i| ix.records[chain[i]].meta.id.clone()),
             matched_entries: matches.len(),
             returned_entries: 0,
             has_more: false,
@@ -753,8 +831,13 @@ pub fn page(path: &str, request: DetailPageRequest) -> Result<SessionDetail, Str
         cwd: ix.cwd.clone(),
         created_iso: ix.created.clone(),
         path: path.into(),
-        engine: if crate::agy::is_agy_path(path) { Some("agy".to_string()) } else { None },
+        engine: if crate::agy::is_agy_path(path) {
+            Some("agy".to_string())
+        } else {
+            None
+        },
         task_id: ix.task_id.clone(),
+        fork: ix.fork.clone(),
         stats: ix.stats.clone(),
         entries: Vec::new(),
         active: Vec::new(),
@@ -853,6 +936,12 @@ fn update_page(
     detail.active = (0..detail.entries.len()).collect();
     let page = detail.page.as_mut().unwrap();
     page.returned_entries = detail.entries.len();
+    page.inherited_returned = ix.fork.as_ref().map_or(0, |fork| {
+        selected
+            .iter()
+            .filter(|&&i| i < fork.inherited_entry_count)
+            .count()
+    });
     page.has_more = start > 0;
     page.previous_cursor = if start > 0 {
         Some(
@@ -862,6 +951,7 @@ fn update_page(
                 query: query.into(),
                 filter: filter.into(),
                 leaf: leaf.clone(),
+                include_inherited: page.inherited_included,
             })
             .map_err(|e| e.to_string())?,
         )

@@ -483,6 +483,72 @@ try {
   assert.equal(props('Thread').detail.entries[0].id,'A-current');
   console.log('PASS bounded detail source A-B-A epoch isolation');
 
+  // The tree uses the backend's complete committed branch, not paged messages.
+  {
+    const main = session('/local-p/main'), review = {
+      ...session('/local-p/review'), parentSessionId:main.id, parentSessionPath:main.path,
+      isSubagent:true, taskId:'review-1',
+    };
+    const fork = { taskId:'task-docs-1', parentSessionId:main.id, sourceSessionId:review.id,
+      sourceTaskId:'task-review-1', sourceEntryId:'checkpoint', inheritedEntryCount:95 };
+    const worker = { ...session('/local-p/docs'), isSubagent:true, taskId:'docs-1',
+      taskIds:['docs-1','docs-2'], fork, parentSessionId:main.id, parentSessionPath:main.path };
+    const node = { id:'worker:task-docs-1', kind:'worker', title:'Document', agent:'writer', context:'fork',
+      status:'delegated', parentId:'design', startEntryId:'marker', taskId:'task-docs-2',
+      attempts:['task-docs-1','task-docs-2'] };
+    const scope = { id:'design', kind:'scope', title:'Review', status:'active', parentId:null, startEntryId:'design' };
+    const lateTree = deferred();
+    f = await fixture({
+      listSessions:async () => [main,review,worker],
+      sessionDetailPage:async(p,r) => ({...paged(p,[r.entryId ?? 'tail'],{branchLeafId:r.branchLeafId}),
+        fork:p===worker.path ? fork : undefined}),
+      sessionTaskTree: async owner => owner.branchLeafId==='obsolete' ? lateTree.promise
+        : {sessionId:main.id,generation:'g1',activeId:'design',nodes:[scope,node],truncated:false},
+      sessionTaskRecall: async (p,r) => ({sessionId:p,generation:r.generation ?? 'worker-gen',
+        rows:[{entryId:'marker',label:'assistant',text:'Only my own run'}],truncated:false,nextOffset:null}),
+    });
+    assert.equal(calls(f,'sessionTaskTree').length,0,'no extra reads on opening a session');
+    props('Sidebar').onTasksChange(true);await pump();
+    const treeProps = () => nodes(props('Sidebar').taskPanel).find(n=>n.type?.name==='TaskTree')?.props;
+    assert.equal(treeProps().tree.nodes.length,2);
+    treeProps().onSelect(scope);await pump();
+    await props('TaskInspector').load({view:'decisions'});
+    let [p,r,owner] = calls(f,'sessionTaskRecall').at(-1).args;
+    assert.equal(p,main.path);assert.equal(r.nodeId,'design');assert.equal(r.generation,'g1');assert.equal(owner,undefined);
+    await props('Thread').onQuery({branchLeafId:'obsolete',filter:'all'});await pump();
+    await props('Thread').onQuery({branchLeafId:'selected',filter:'all'});await pump();
+    lateTree.resolve({sessionId:main.id,generation:'g1',nodes:[]});await pump();
+    assert.equal(treeProps().tree.nodes.length,2,'late response from prior branch ignored');
+    assert.equal(props('TaskInspector'),undefined);
+    treeProps().onSelect(node);await pump();
+    const inspector = props('TaskInspector');
+    assert.equal(inspector.worker.path,worker.path);
+    await inspector.load({view:'evidence',taskId:'task-docs-1'});
+    [p,r,owner] = calls(f,'sessionTaskRecall').at(-1).args;
+    assert.equal(p,worker.path); assert.equal(r.parentSessionId,main.id);
+    assert.equal(r.taskId,'task-docs-1'); assert.equal(r.branchLeafId,undefined);
+    assert.deepEqual(owner,{path:main.path,generation:'g1',branchLeafId:'selected'});
+    await assert.rejects(inspector.load({view:'summary',taskId:'task-review-1'}),/unique worker/);
+    inspector.onJump('marker');await pump();
+    assert.equal(props('Thread').detail.path,main.path,'delegation anchor is in the owner');
+    inspector.onJump('marker','task-docs-1');await pump();
+    assert.equal(props('Thread').detail.path,worker.path,'same entry ID inside worker has separate identity');
+    assert.equal(props('TaskInspector'),undefined);
+    const staleParent = props('Thread').onOpenParent;
+    props('Thread').onOpenSource();await pump();
+    assert.equal(props('Thread').detail.path,review.path,'context source is not the parent');
+    assert.equal(props('Thread').pageRequest.entryId,'checkpoint');
+    assert.equal(props('Thread').pageRequest.branchLeafId,'checkpoint');
+    await props('Thread').onLoadEarlier(); await pump();
+    assert.equal(calls(f,'sessionDetailPage').at(-1).args[1].entryId,undefined,'cursor must not replay anchor');
+    staleParent(); await pump(); assert.equal(props('Thread').detail.path,review.path);
+    props('Thread').onOpenParent();await pump(); assert.equal(props('Thread').detail.path,main.path);
+    await assert.rejects(inspector.load({view:'summary'}),/selection changed/);
+    assert.equal(calls(f,'sessionTaskRecall').length,2);
+    assert.equal(calls(f,'sendMessage').length,0);
+    console.log('PASS lazy branch tasks, exact attempt IPC, stale reads, collisions and distinct source vs parent navigation');
+  }
+
   const body = deferred();
   f = await fixture({sessionDetailPage: async p=>paged(p,['giant']),sessionEntryBody:()=>body.promise});
   const bodyTask = props('Thread').onBodyChunk('g1','giant',0); await pump();

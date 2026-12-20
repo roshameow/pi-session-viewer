@@ -7,6 +7,7 @@ mod local_links;
 mod web_links;
 mod remote;
 mod sessions;
+mod task_api;
 #[cfg(target_os = "macos")]
 mod terminal_launch;
 
@@ -870,6 +871,8 @@ pub fn run() {
             list_sessions,
             session_detail,
             session_detail_page,
+            task_api::session_task_tree,
+            task_api::session_task_recall,
             session_entry_body,
             pi_bin_path,
             pi_version,

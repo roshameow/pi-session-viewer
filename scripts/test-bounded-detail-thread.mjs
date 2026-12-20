@@ -91,6 +91,33 @@ try {
   assert.equal(button('All').props.className,'filter-btn active');
   console.log('PASS entry navigation synchronizes search/filter without issuing stale query');
 
+  // Loading a source link mounts Thread directly on a historical branch. It
+  // must not issue a stale default-filter request on the very first render.
+  const fork = {taskId:'task-demo-123',parentSessionId:'main',sourceSessionId:'reviewer',sourceEntryId:'end',inheritedEntryCount:2};
+  const fresh = {...detail([entry('copy'),entry('past'),entry('own')]),fork,taskId:'demo-123'};
+  fresh.stats.firstRequest={input:30,cacheRead:60,cacheWrite:10};
+  const mounted = [];
+  setup({detail:{...fresh,page:page({inheritedEntries:2,inheritedReturned:2,inheritedIncluded:true})},
+    pageRequest:{entryId:'own',branchLeafId:'own',filter:'all',includeInherited:true},
+    liveBlocks:[],running:false,onQuery:async r=>mounted.push(r)});
+  await pump();await advance(400);
+  assert.equal(mounted.length,0,'mounting an external link must not clear the anchor');
+  assert.match(renderToStaticMarkup(tree),/Fork point · Worker history/);
+  assert.match(renderToStaticMarkup(tree),/60\.0%/);
+  const workerContext = () => nodes(tree).find(n=>n.type?.name==='WorkerContext').props;
+  workerContext().onToggle();assert.equal(mounted[0].includeInherited,false);
+  assert.equal(mounted[0].branchLeafId,'own');
+  setup({detail:fresh,liveBlocks:[],running:false,preview:true});
+  assert.doesNotMatch(renderToStaticMarkup(tree),/data-entry-id="copy"/);
+  workerContext().onToggle();render();
+  assert.match(renderToStaticMarkup(tree),/data-entry-id="copy"/);
+  assert.equal(fresh.entries.length,3);
+  const joined=prependDetailPage(detail([entry('own')],page({inheritedReturned:0})),
+    detail([entry('old1'),entry('old2')],page({inheritedReturned:2})));
+  assert.equal(joined.page.inheritedReturned,2);
+  assert.equal(joined.entries[2].id,'own');
+  console.log('PASS direct anchor mount, first-prompt cache share, prefix toggle, boundary and paged inherited counts');
+
   // Giant bodies are server-matched even when the page preview omits the needle.
   const previewEntry={...entry('giant','toolResult'),toolCallId:'tool-1',toolName:'codemode',bodyRef:{generation:'fixture-g1',entryId:'giant',byteLength:52*1024*1024,recordOffset:123,preview:true}};
   setup({detail:detail([previewEntry],page({matchedEntries:1,toolPairs:[{toolCallId:'tool-1',callEntryId:'ancient-call',resultEntryId:'giant'}]})),
