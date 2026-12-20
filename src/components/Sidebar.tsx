@@ -73,7 +73,7 @@ function SessionItem({
         const rect = e.currentTarget.getBoundingClientRect();
         onContextMenu(s, rect.left, rect.bottom);
       }}
-      title={`${s.cwd}\n${s.path}\n${
+      title={s.engine === "kiro" ? `Kiro CLI · read-only\n${s.cwd}\n${s.id}` : `${s.cwd}\n${s.path}\n${
         s.running
           ? s.inRmux
             ? `⛭ in rmux: ${s.rmuxTarget ?? ""} (closable tab)`
@@ -87,6 +87,7 @@ function SessionItem({
         <span className="session-title">{title}</span>
         {s.fork && <span className="runtime-chip fork-chip" title={`Inherited from ${s.fork.sourceSessionId} · ${s.fork.inheritedEntryCount} entries`}>Fork</span>}
         {s.engine === "agy" && <span className="engine-chip agy" title="Antigravity session">agy</span>}
+        {s.engine === "kiro" && <span className="engine-chip kiro" title="Kiro CLI session · read-only">kiro</span>}
       </div>
       <div className="session-item-line2">
         <span className="session-time">{relTime(s.updatedAt)}</span>
@@ -323,6 +324,7 @@ export const Sidebar = React.memo(function Sidebar({
       (s.firstMessage ?? "").toLowerCase().includes(q) ||
       (s.lastMessage ?? "").toLowerCase().includes(q) ||
       (s.taskId ?? "").toLowerCase().includes(q) ||
+      (s.engine === "kiro" && q === "kiro") ||
       s.id.toLowerCase().includes(q);
     for (const s of sessions) {
       if (!match(s)) continue;
@@ -746,7 +748,7 @@ export const Sidebar = React.memo(function Sidebar({
             {(ctxMenu.s.isSubagent ? "[sub] " : "") +
               (ctxMenu.s.name || ctxMenu.s.firstMessage || "(empty)").slice(0, 42)}
           </div>
-          <button
+          {ctxMenu.s.engine !== "kiro" && <button
             className="ctx-item"
             onClick={() => {
               onOpenTerminal(ctxMenu.s.path);
@@ -754,7 +756,7 @@ export const Sidebar = React.memo(function Sidebar({
             }}
           >
             <span>⛭</span> {ctxMenu.s.engine === "agy" ? "Open in agy TUI (terminal)" : "Open in pi TUI (terminal)"}
-          </button>
+          </button>}
           <button
             className="ctx-item"
             onClick={async () => {
@@ -768,7 +770,7 @@ export const Sidebar = React.memo(function Sidebar({
           >
             <span>⧉</span> Copy session id
           </button>
-          {ctxMenu.s.inRmux && ctxMenu.s.rmuxAttached && !ctxMenu.s.rmuxDead && (
+          {ctxMenu.s.engine !== "kiro" && ctxMenu.s.inRmux && ctxMenu.s.rmuxAttached && !ctxMenu.s.rmuxDead && (
             <button
               className="ctx-item"
               title="Detach all terminals from this rmux session — the agent keeps running"
@@ -781,7 +783,7 @@ export const Sidebar = React.memo(function Sidebar({
               <span>⊘</span> Detach from rmux
             </button>
           )}
-          {ctxMenu.s.inRmux && (
+          {ctxMenu.s.engine !== "kiro" && ctxMenu.s.inRmux && (
             <button
               className="ctx-item danger"
               title="Close the rmux session — terminates the agent process running inside (hard stop, unlike Detach; works for detached sessions too)"
@@ -803,7 +805,7 @@ export const Sidebar = React.memo(function Sidebar({
               )}
             </button>
           )}
-          {!ctxMenu.s.isSubagent && !remoteHost && ctxMenu.s.engine !== "agy" && (
+          {!ctxMenu.s.isSubagent && !remoteHost && ctxMenu.s.engine !== "agy" && ctxMenu.s.engine !== "kiro" && (
             <>
               <button
                 ref={transferToggle}
@@ -829,7 +831,7 @@ export const Sidebar = React.memo(function Sidebar({
               )}
             </>
           )}
-          <button
+          {ctxMenu.s.engine !== "kiro" && <button
             className={`ctx-item danger ${confirmingDelete ? "confirm" : ""}`}
             onClick={async () => {
               if (!confirmingDelete) {
@@ -850,7 +852,7 @@ export const Sidebar = React.memo(function Sidebar({
             ) : (
               <span>🗑 Delete session</span>
             )}
-          </button>
+          </button>}
         </div>
       )}
     </div>

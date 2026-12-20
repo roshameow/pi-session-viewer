@@ -239,7 +239,21 @@ try {
   assert.match(piFullHtml, /Export HTML/);
   console.log('PASS AGY vs Pi TUI and Export actions in Thread header');
 
-  console.log('ALL AGY adaptation tests passed!');
+  const kiro = { ...agyMain, id: 'sess_fixture', path: '/fixture/messages.jsonl', engine: 'kiro',
+    name: 'Kiro test history', running: false, inRmux: false, termAlive: false };
+  const kiroSidebar = render(Sidebar, { ...sidebarProps, sessions: [kiro], selectedSessionPath: kiro.path });
+  assert.match(kiroSidebar, /engine-chip kiro/);
+  assert.match(kiroSidebar, /Kiro test history/);
+  const kiroThread = render(Thread, {
+    detail: { ...detail, id: kiro.id, path: kiro.path, engine: 'kiro' },
+    liveBlocks: [], running: false, preview: false,
+  });
+  assert.match(kiroThread, /Analyze the architecture document/);
+  assert.match(kiroThread, /sess_fixture/);
+  assert.doesNotMatch(kiroThread, /Open (agy )?TUI|Export HTML|⇄ Attach|\$[0-9]/);
+  console.log('PASS Kiro read-only history, no Pi actions or invented cost');
+
+  console.log('ALL AGY and Kiro adaptation tests passed!');
 } finally {
   await rm(scratch, { recursive: true, force: true }).catch(() => {});
 }

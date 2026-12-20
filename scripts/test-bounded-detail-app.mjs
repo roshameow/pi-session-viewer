@@ -114,6 +114,22 @@ try {
   const calls = (f, name) => f.calls.filter(c => c.name === name);
 
   {
+    const path = '/fixture/kiro/messages.jsonl';
+    const f = await fixture({
+      listSessions: async () => [{ ...session(path), engine: 'kiro' }],
+      sessionDetailPage: async p => ({ ...detail(p), engine: 'kiro', page: { generation: 'kiro-1' } }),
+    });
+    assert.equal(props('Thread').detail.engine, 'kiro');
+    assert.equal(props('Composer'), undefined);
+    assert.equal(props('Sidebar').onTasksChange, undefined);
+    assert.equal(props('Thread').localFilesAllowed, false);
+    assert.match(text(tree), /Kiro CLI session · read-only/);
+    await props('Sidebar').onTransferToRemote(path, 'A');
+    assert.equal(calls(f, 'transferSessionToRemote').length, 0);
+    console.log('PASS Kiro preview stays read-only without Pi tasks, transfer or composer');
+  }
+
+  {
     const f = await fixture({ transferSessionToRemote: async () => "test-rmux" });
     const transfer = props('Sidebar').onTransferToRemote;
     const target = props('Sidebar').sessions[0].path;

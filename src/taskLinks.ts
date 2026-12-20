@@ -18,7 +18,7 @@ function inventory(sessions: SessionMeta[]) {
   if (known) return known;
   const byId: Lookup = new Map(), workers: Lookup = new Map();
   for (const row of sessions) {
-    if (row.engine === "agy" || /subagent-task-[^/\\]*\.jsonl$/.test(row.path)) continue;
+    if (row.engine === "agy" || row.engine === "kiro" || /subagent-task-[^/\\]*\.jsonl$/.test(row.path)) continue;
     add(byId, row.id, row);
     if (!row.isSubagent || !row.parentSessionId || row.parentSessionId === row.id) continue;
     for (const task of [row.taskId, row.fork?.taskId, ...(row.taskIds ?? [])]) {

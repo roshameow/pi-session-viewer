@@ -430,6 +430,7 @@ body {
   font-weight: 600;
   text-transform: uppercase;
 }
+.engine-chip.kiro,
 .engine-chip.agy {
   color: #c084fc;
   background: rgba(192, 132, 252, 0.15);

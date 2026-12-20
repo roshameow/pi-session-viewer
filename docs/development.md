@@ -4,6 +4,12 @@ Pi coding agent 的桌面端(Tauri v2 + React):浏览全部会话、查看对话
 
 GitHub: https://github.com/roshameow/pi-session-viewer
 
+## 0.1.20 — Local Kiro CLI reader
+
+- `kiro.rs` discovers matching workspaces from bounded `session.json` sidecars. Check the directory and session ID, not a decoded hash or a title. Never add a project or mix local Kiro records into remote inventories.
+- The bounded reader indexes `messages.jsonl` in file order, skipping bookkeeping and using `toolCallId` rather than arrival order. The generation covers transcript identity and projected sidecar fields. Kiro actions are blocked at both the UI and command boundaries.
+- Synthetic checks: `npm run test:agy`, `npm run test:detail` and `cargo test --offline --locked --manifest-path src-tauri/Cargo.toml --lib -- kiro::tests:: --test-threads=1`. The ignored local read check requires explicit permission, a supplied session root and an exact ID. Keep transcripts and live verification output out of the repository.
+
 ## 0.1.19 — Reading first-request cache telemetry
 
 `pi-subagent-durable` 0.2.1 changes Codex routing in the worker, not the persisted v1 format. Desktop reads neither request headers nor provider streams. The first new assistant record fixes the sample, even if its usage is missing. A logged `cacheRead: 0` is a valid counter when there are prompt tokens, but a provider adapter may normalize omitted telemetry to zero. It does not prove a server miss. `npm run test:detail` covers a positive share, a recorded zero and an unavailable breakdown. No model calls are needed.

@@ -665,6 +665,9 @@ pub fn list_projects() -> Vec<Project> {
             }
         }
     }
+    if !source.remote {
+        crate::kiro::count_existing(&mut out);
+    }
     out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
     *cache =
         Some((std::time::Instant::now(), source, fp, out.clone()));
@@ -2943,6 +2946,9 @@ pub fn list_sessions(project_key: &str) -> Vec<SessionMeta> {
         let agy_sessions = crate::agy::list_agy_sessions_with_runtime(&cwd, rmux_map);
         out.extend(agy_sessions);
     }
+    if !source.remote {
+        crate::kiro::append_existing(&mut out);
+    }
 
     out.sort_by(|a, b| {
         b.updated_at.cmp(&a.updated_at).then_with(|| a.path.cmp(&b.path))
@@ -3765,6 +3771,9 @@ fn read_tail(
 // ---------------------------------------------------------------------------
 
 pub fn session_detail(path: &str) -> Result<SessionDetail, String> {
+    if crate::kiro::is_local_log(Path::new(path)) {
+        return detail::page(path, detail::DetailPageRequest::default());
+    }
     // Explicit legacy/export path: never retain an unbounded full-detail cache.
     let data = fs::read(path).map_err(|e| format!("Failed to read session file: {e}"))?;
     let text = String::from_utf8_lossy(&data);

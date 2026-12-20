@@ -154,6 +154,7 @@ struct Record {
 struct Index {
     path: PathBuf,
     fp: Fingerprint,
+    kiro: bool,
     generation: String,
     id: String,
     cwd: String,
@@ -220,13 +221,21 @@ fn parsed() -> &'static Mutex<ParsedCache> {
     PARSED_CACHE.get_or_init(|| Mutex::new(ByteCache::new(PARSED_BYTES)))
 }
 pub(crate) fn current_generation(path: &str) -> Result<String, String> {
-    let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
-    Ok(generation(&path, &Fingerprint::path(&path)?))
+    let canonical = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let header = crate::kiro::detail_header(Path::new(path), &canonical)?;
+    Ok(generation(
+        &canonical,
+        &Fingerprint::path(&canonical)?,
+        header.as_ref(),
+    ))
 }
-fn generation(path: &Path, fp: &Fingerprint) -> String {
+fn generation(path: &Path, fp: &Fingerprint, header: Option<&crate::kiro::Header>) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
     fp.hash(&mut h);
+    if let Some(header) = header {
+        header.hash(&mut h);
+    }
     format!("{:016x}", h.finish())
 }
 fn str_field(v: &Value, key: &str) -> String {
@@ -241,20 +250,34 @@ fn record_projection(
     len: u64,
     preview: bool,
     query: Option<&str>,
+    kiro: bool,
 ) -> Result<json::Projection, String> {
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| e.to_string())?;
-    json::project(file.take(len), preview, query)
+    if kiro {
+        json::kiro(file.take(len), preview, query)
+    } else {
+        json::project(file.take(len), preview, query)
+    }
 }
-fn index(path: &str) -> Result<Arc<Index>, String> {
-    let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+fn parse_record(kiro: bool, kind: &str, value: &Value) -> Option<Entry> {
+    if kiro {
+        crate::kiro::parse_entry(value)
+    } else {
+        super::parse_entry(kind, value)
+    }
+}
+fn index(input: &str) -> Result<Arc<Index>, String> {
+    let path = fs::canonicalize(input).map_err(|e| e.to_string())?;
+    let header = crate::kiro::detail_header(Path::new(input), &path)?;
     let fp = Fingerprint::path(&path)?;
+    let version = generation(&path, &fp, header.as_ref());
     if let Some(cached) = indices()
         .lock()
         .map_err(|_| "Index cache poisoned")?
         .get(&path)
     {
-        if cached.fp == fp {
+        if cached.fp == fp && cached.generation == version {
             let file = File::open(&path).map_err(|e| e.to_string())?;
             validate(&path, &file, &fp)?;
             return Ok(cached);
@@ -270,7 +293,7 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
         .map_err(|_| "Index cache poisoned")?
         .get(&path)
     {
-        if cached.fp == fp {
+        if cached.fp == fp && cached.generation == version {
             let file = File::open(&path).map_err(|e| e.to_string())?;
             validate(&path, &file, &fp)?;
             return Ok(cached);
@@ -283,7 +306,8 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
     let mut ix = Index {
         path: path.clone(),
         fp: fp.clone(),
-        generation: generation(&path, &fp),
+        kiro: header.is_some(),
+        generation: version,
         id: String::new(),
         cwd: String::new(),
         created: String::new(),
@@ -307,7 +331,15 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
         malformed: 0,
         bytes: 0,
     };
-    let is_agy = crate::agy::is_agy_path(&path.to_string_lossy());
+    let is_agy = !ix.kiro && crate::agy::is_agy_path(&path.to_string_lossy());
+    let mut kiro_tools = HashMap::new();
+    if let Some(header) = header {
+        ix.id = header.id;
+        ix.cwd = header.cwd;
+        ix.created = header.created;
+        ix.stats.model = header.model;
+        ix.stats.provider = Some("Kiro CLI".into());
+    }
     if is_agy {
         if let Some(id) = crate::agy::conversation_id_from_path(&path.to_string_lossy()) {
             ix.id = id.clone();
@@ -348,11 +380,15 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
         }
         non_whitespace = false;
         let len = offset - start - 1;
-        let projection = record_projection(&mut file, start, len, false, None);
+        let projection = record_projection(&mut file, start, len, false, None, ix.kiro);
         match projection {
             Ok(p) => {
                 let v = p.value;
-                let kind = str_field(&v, "type");
+                let kind = if ix.kiro {
+                    "message".to_owned()
+                } else {
+                    str_field(&v, "type")
+                };
                 if kind == "session" {
                     ix.id = str_field(&v, "id");
                     ix.cwd = str_field(&v, "cwd");
@@ -361,7 +397,23 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
                     if !is_agy && ix.records.is_empty() {
                         ix.fork = super::parse_fork(&v);
                     }
-                } else if let Some(mut meta) = super::parse_entry(&kind, &v) {
+                } else if let Some(mut meta) = parse_record(ix.kiro, &kind, &v) {
+                    if ix.kiro {
+                        if ix.by_id.contains_key(&meta.id) {
+                            ix.malformed += 1;
+                            start = offset;
+                            continue;
+                        }
+                        // Kiro is an event stream, not a Pi parent-ID tree. Link only
+                        // retained messages; metadata/usage events are not ancestors.
+                        meta.parent_id = ix.records.last().map(|record| record.meta.id.clone());
+                        if let Some(ContentBlock::ToolCall { id, name, .. }) = meta.content.first()
+                        {
+                            kiro_tools.insert(id.clone(), name.clone());
+                        } else if let Some(id) = &meta.tool_call_id {
+                            meta.tool_name = kiro_tools.remove(id);
+                        }
+                    }
                     let n = ix.records.len();
                     let inherited = ix.fork.as_mut().is_some_and(|f| f.inherited(n, &kind));
                     match kind.as_str() {
@@ -496,17 +548,19 @@ fn index(path: &str) -> Result<Arc<Index>, String> {
     }
     #[cfg(not(test))]
     {
-        if !is_agy {
+        if !is_agy && !ix.kiro {
             ix.task_id = super::subagent_index()
                 .1
                 .get(&ix.id)
                 .and_then(|t| t.last().cloned());
         }
-        ix.stats.context_limit = ix
-            .stats
-            .model
-            .as_deref()
-            .and_then(super::model_context_window);
+        if !ix.kiro {
+            ix.stats.context_limit = ix
+                .stats
+                .model
+                .as_deref()
+                .and_then(super::model_context_window);
+        }
     }
     if let Some(fork) = &mut ix.fork {
         fork.inherited_entry_count = fork.inherited_entry_count.min(ix.records.len());
@@ -614,10 +668,10 @@ fn entry(ix: &Index, file: &mut File, n: usize) -> Result<Arc<Entry>, String> {
         file.seek(SeekFrom::Start(r.offset))
             .map_err(|e| e.to_string())?;
         let v: Value = serde_json::from_reader(file.take(r.len)).map_err(|e| e.to_string())?;
-        super::parse_entry(&r.meta.kind, &v).ok_or("Invalid indexed entry")?
+        parse_record(ix.kiro, &r.meta.kind, &v).ok_or("Invalid indexed entry")?
     } else {
-        let p = record_projection(file, r.offset, r.len, true, None)?;
-        let mut e = super::parse_entry(&r.meta.kind, &p.value).ok_or("Invalid indexed entry")?;
+        let p = record_projection(file, r.offset, r.len, true, None, ix.kiro)?;
+        let mut e = parse_record(ix.kiro, &r.meta.kind, &p.value).ok_or("Invalid indexed entry")?;
         e.body_ref = Some(BodyRef {
             generation: ix.generation.clone(),
             entry_id: e.id.clone(),
@@ -774,9 +828,17 @@ pub fn page(path: &str, request: DetailPageRequest) -> Result<SessionDetail, Str
                 pairs.push((call, n, id.clone()));
             }
         }
+        // Kiro tool calls are standalone records, never mixed with assistant text.
+        if ix.kiro
+            && filter == "no-tools"
+            && matches!(e.content.first(), Some(ContentBlock::ToolCall { .. }))
+        {
+            continue;
+        }
         if accepted(e, labeled, &filter)
             && (query.is_empty()
-                || record_projection(&mut file, r.offset, r.len, false, Some(&query))?.matched)
+                || record_projection(&mut file, r.offset, r.len, false, Some(&query), ix.kiro)?
+                    .matched)
         {
             matches.push(n);
         }
@@ -831,7 +893,9 @@ pub fn page(path: &str, request: DetailPageRequest) -> Result<SessionDetail, Str
         cwd: ix.cwd.clone(),
         created_iso: ix.created.clone(),
         path: path.into(),
-        engine: if crate::agy::is_agy_path(path) {
+        engine: if ix.kiro {
+            Some("kiro".to_string())
+        } else if crate::agy::is_agy_path(path) {
             Some("agy".to_string())
         } else {
             None
@@ -918,9 +982,7 @@ pub fn page(path: &str, request: DetailPageRequest) -> Result<SessionDetail, Str
         return Err("METADATA_LIMIT: page metadata exceeds byte budget".into());
     }
     validate(&ix.path, &file, &ix.fp)?;
-    if fs::canonicalize(path).map_err(|e| e.to_string())? != ix.path {
-        return Err(stale());
-    }
+    validate_source(path, &ix)?;
     Ok(detail)
 }
 fn update_page(
@@ -1044,10 +1106,18 @@ pub fn body(
         chunk.complete = false;
     }
     validate(&ix.path, &file, &ix.fp)?;
-    if fs::canonicalize(path).map_err(|e| e.to_string())? != ix.path {
+    validate_source(path, &ix)?;
+    Ok(chunk)
+}
+
+// A renamed session or changed Kiro sidecar also invalidates outstanding cursors.
+fn validate_source(path: &str, ix: &Index) -> Result<(), String> {
+    if fs::canonicalize(path).map_err(|e| e.to_string())? != ix.path
+        || (ix.kiro && current_generation(path)? != ix.generation)
+    {
         return Err(stale());
     }
-    Ok(chunk)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -22,6 +22,23 @@ pub(super) fn project(
     preview: bool,
     query: Option<&str>,
 ) -> Result<Projection, String> {
+    project_as(reader, preview, query, Mode::Root)
+}
+
+pub(super) fn kiro(
+    reader: impl Read,
+    preview: bool,
+    query: Option<&str>,
+) -> Result<Projection, String> {
+    project_as(reader, preview, query, Mode::KiroRoot)
+}
+
+fn project_as(
+    reader: impl Read,
+    preview: bool,
+    query: Option<&str>,
+    root: Mode,
+) -> Result<Projection, String> {
     let mut parser = Parser {
         input: BufReader::with_capacity(BUFFER_BYTES, reader),
         preview,
@@ -35,7 +52,7 @@ pub(super) fn project(
     if parser.peek()? != Some(b'{') {
         return Err("JSON record must be an object".into());
     }
-    let value = parser.value(Mode::Root, 0)?.unwrap_or(Value::Null);
+    let value = parser.value(root, 0)?.unwrap_or(Value::Null);
     parser.whitespace()?;
     if parser.peek()?.is_some() {
         return Err("trailing data after JSON record".into());
@@ -106,6 +123,8 @@ impl Matcher {
 #[derive(Clone, Copy)]
 enum Mode {
     Root,
+    KiroRoot,
+    KiroPayload,
     Message,
     Block(bool),
     Content(bool),
@@ -178,9 +197,14 @@ impl<R: Read> Parser<R> {
                     return Err("JSON nesting exceeds 128".into());
                 }
                 match mode {
-                    Mode::Root | Mode::Message | Mode::Block(_) | Mode::Stats | Mode::Fork | Mode::Skip(_) => {
-                        self.object(mode, depth + 1)
-                    }
+                    Mode::Root
+                    | Mode::KiroRoot
+                    | Mode::KiroPayload
+                    | Mode::Message
+                    | Mode::Block(_)
+                    | Mode::Stats
+                    | Mode::Fork
+                    | Mode::Skip(_) => self.object(mode, depth + 1),
                     _ => {
                         self.truncated = true;
                         self.object(Mode::Skip(false), depth + 1)
@@ -247,6 +271,18 @@ impl<R: Read> Parser<R> {
     fn field(&self, mode: Mode, key: &str) -> Mode {
         match mode {
             Mode::Skip(search) => Mode::Skip(search),
+            Mode::KiroRoot => match key {
+                "id" | "timestamp" => Mode::Metadata(false),
+                "payload" => Mode::KiroPayload,
+                _ => Mode::Skip(false),
+            },
+            Mode::KiroPayload => match key {
+                "type" | "operationType" | "toolCallId" | "success" => Mode::Metadata(false),
+                "toolName" => Mode::Metadata(true),
+                "content" => Mode::Bulk(self.preview),
+                "args" => Mode::Skip(true),
+                _ => Mode::Skip(false),
+            },
             // Fork provenance only. Never retain paths, cache keys or provider options.
             Mode::Fork => match key {
                 "version" | "childId" | "taskId" | "sourceSessionId" | "parentSessionId"

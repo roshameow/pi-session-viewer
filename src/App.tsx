@@ -538,7 +538,7 @@ export default function App() {
           }
           const d = detailRef.current;
           const row = ss?.find(s => s.path === d?.path);
-          if (d && row?.running && (row.size !== d.size || row.updatedAt !== d.updatedAt)) {
+          if (d && row && (row.running || row.engine === "kiro") && (row.size !== d.size || row.updatedAt !== d.updatedAt)) {
             const detailToken = q.capture("detail");
             await readDetail(detailToken, true, () => !current());
             if (!current() || !valid(detailToken)) return;
@@ -619,7 +619,7 @@ export default function App() {
 
   const send = async (msg: string): Promise<boolean> => {
     const token = sequenceRef.current.capture("detail");
-    if (!detail || running || !token.path || !valid(token)) return false;
+    if (!detail || detail.engine === "kiro" || running || !token.path || !valid(token)) return false;
     clearLive();
     const channel = new Channel<PiEvent>();
     channel.onmessage = ev => {
@@ -691,7 +691,7 @@ export default function App() {
     const eligible = () => valid(token) && !sourceRef.current && sessionPathsRef.current.has(path);
     if (!eligible() || !remoteHosts.includes(host)) return;
     const row = sessions.find(s => s.path === path);
-    if (!row || row.isSubagent || row.engine === "agy") return;
+    if (!row || row.isSubagent || row.engine === "agy" || row.engine === "kiro") return;
     try {
       const base = row.cwd.split("/").filter(Boolean).pop() || "project";
       const remoteCwd = prompt(`Existing working directory on ${host} (absolute or ~/…):`, `~/Code/${base}`)?.trim();
@@ -749,11 +749,11 @@ export default function App() {
   const parentSession = parentId && selectedRow?.parentSessionPath ? resolveSession(sessions, parentId) : undefined;
   const canInsertDataDraft = valid(draftTarget) && !sourcePending &&
     remoteHost === null && sourceRef.current === null && draftTarget.source === null &&
-    !!detail && detail.path === draftTarget.path && !draftRunningRef.current;
+    !!detail && detail.engine !== "kiro" && detail.path === draftTarget.path && !draftRunningRef.current;
   const insertDataDraft = (instruction: string): boolean => {
     const eligible = () => valid(draftTarget) && draftTarget.source === null &&
       sourceRef.current === null && detailRef.current?.path === draftTarget.path &&
-      activePathRef.current === draftTarget.path && !draftRunningRef.current;
+      detailRef.current?.engine !== "kiro" && activePathRef.current === draftTarget.path && !draftRunningRef.current;
     if (!eligible() || !draftTarget.path || instruction.length > 9000) return false;
     const key = JSON.stringify([draftTarget.source, draftTarget.path]);
     setDrafts(prev => {
@@ -870,11 +870,13 @@ export default function App() {
               onOpenParent={parentSession && selectedRow?.parentSessionPath === parentSession.path ? () => openLinkedSession(parentSession) : undefined}
               parentId={parentId}
               sourceTitle={forkSource && sessionTitle(forkSource.path)}
-              localFilesAllowed={remoteHost === null && sourceRef.current === null && sequenceRef.current.ready && !sourcePending}
+              localFilesAllowed={detail.engine !== "kiro" && remoteHost === null && sourceRef.current === null && sequenceRef.current.ready && !sourcePending}
               canOpenLocalFile={canOpenLocalFile}
               pageBusy={pageBusy} pageNotice={pageNotice} pageRequest={pageRequestRef.current}
               onQuery={changeDetailQuery} onLoadEarlier={() => navigateDetail()} onLoadEntry={navigateDetail} onBodyChunk={readBodyChunk} />
-            {detail.path.includes("antigravity-cli") || sessions.find(s => s.path === detail.path)?.engine === "agy" ? (
+            {detail.engine === "kiro" ? (
+              <div className="agy-readonly-notice">Kiro CLI session · read-only in desktop viewer</div>
+            ) : detail.path.includes("antigravity-cli") || sessions.find(s => s.path === detail.path)?.engine === "agy" ? (
               <div className="agy-readonly-notice">
                 <span>Antigravity session · read-only in desktop viewer</span>
               </div>

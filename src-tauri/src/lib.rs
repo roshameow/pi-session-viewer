@@ -1,6 +1,7 @@
 mod agent;
 pub mod agy;
 mod agy_history;
+mod kiro;
 mod config;
 mod data_access;
 mod local_links;
@@ -140,6 +141,7 @@ async fn export_session_html(session_path: String) -> Result<String, String> {
 }
 
 fn export_session_html_sync(session_path: &str) -> Result<String, String> {
+    kiro::reject_action(session_path)?;
     let bin = sessions::resolve_pi_bin().ok_or("pi executable not found")?;
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let downloads = std::path::Path::new(&home).join("Downloads");
@@ -219,6 +221,7 @@ async fn delete_session(path: String) -> Result<(), String> {
 }
 
 fn delete_session_sync(path: &str) -> Result<(), String> {
+    kiro::reject_action(path)?;
     // 远程:把缓存路径映射回主机真实路径(~/.pi/remote/<host>/agent -> ~/.pi/agent)
     let remote_host = remote::current_host();
     let map_remote = |p: &std::path::Path| -> std::path::PathBuf {
@@ -454,6 +457,7 @@ async fn detach_from_rmux(session_path: String) -> Result<(), String> {
 }
 
 fn detach_from_rmux_sync(session_path: &str) -> Result<(), String> {
+    kiro::reject_action(session_path)?;
     if let Some(host) = remote::current_host() {
         let map = sessions::rmux_runtime_map();
         let rt = map.get(session_path).ok_or("session is not running in an rmux window on this host")?;
@@ -501,6 +505,7 @@ async fn kill_rmux_session(session_path: String) -> Result<(), String> {
 }
 
 fn kill_rmux_session_sync(session_path: &str) -> Result<(), String> {
+    kiro::reject_action(session_path)?;
     if let Some(host) = remote::current_host() {
         let map = sessions::rmux_runtime_map();
         let rt = map.get(session_path).ok_or("session is not running in an rmux window on this host")?;
@@ -584,6 +589,7 @@ async fn transfer_session_to_remote(
     prompt: String,
 ) -> Result<String, String> {
     spawn_blocking(move || remote::with_current_source(|| {
+        kiro::reject_action(&session_path)?;
         remote::validate_transfer_host(&host)?;
         let canonical = remote::local_transfer_path(&session_path)?;
         let canonical = canonical.to_str().ok_or("Invalid session path")?;
@@ -677,6 +683,7 @@ fn start_remote_pi(host: &str, cwd: &str, session_path: &str) -> Result<String, 
 }
 
 fn open_in_terminal_sync(session_path: &str) -> Result<String, String> {
+    kiro::reject_action(session_path)?;
     if let Some(host) = remote::current_host() {
         let cwd = sessions::session_header(session_path)
             .map(|d| d.cwd)
@@ -761,6 +768,7 @@ async fn attach_session(session_path: String) -> Result<String, String> {
 }
 
 fn attach_session_sync(session_path: &str) -> Result<String, String> {
+    kiro::reject_action(session_path)?;
     let is_agy = crate::agy::is_agy_path(session_path);
     let cwd = if is_agy {
         let id = crate::agy::conversation_id_from_path(session_path).unwrap_or_default();

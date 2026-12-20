@@ -509,11 +509,12 @@ export function Thread({
               <div className="session-head-main">
                 <div className="session-head-title">
                   <span className="session-provider">{detail.stats.provider ? `(${detail.stats.provider}) ` : ""}</span>
-                  {detail.stats.model ?? "pi session"}
+                  {detail.stats.model ?? (detail.engine === "kiro" ? "Kiro session" : "pi session")}
                 </div>
                 <div className="session-head-meta">
-                  {detail.fork ? "New usage · " : ""}{detail.stats.messageCount} messages · {fmtTokens(detail.stats.tokenCount)} · $
-                  {detail.stats.costTotal.toFixed(4)} · {detail.cwd}
+                  {detail.fork ? "New usage · " : ""}{detail.stats.messageCount} messages ·{" "}
+                  {detail.engine !== "kiro" && <>{fmtTokens(detail.stats.tokenCount)} · ${detail.stats.costTotal.toFixed(4)} · </>}
+                  {detail.cwd}
                 </div>
                 <div className="session-head-meta">
                   {detail.stats.contextTokens != null && detail.stats.contextLimit != null && (
@@ -544,7 +545,7 @@ export function Thread({
                   )}
                 </div>
               </div>
-              {!preview && <div className="session-head-actions">
+              {!preview && detail.engine !== "kiro" && <div className="session-head-actions">
                 <button
                   className="export-btn"
                   onClick={doAttach}

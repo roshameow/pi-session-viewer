@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.20 — 2026-12-20
+
+- Read local Kiro CLI history in **Sessions** for matching existing workspaces. Search by title, session ID or `kiro`; page through messages, reasoning, tool calls and results paired by ID.
+- Keep Kiro read-only. No additional projects, CLI launches, Pi task controls, transfers, deletion or session export. Do not present Kiro credits as token counts or dollar costs.
+
 ## 0.1.19 — 2026-12-20
 
 - Clarify **First request** in the worker tooltip and docs: a fork starts counting after copied history. Distinguish a logged zero from unavailable counters. The percentage describes prompt tokens, not cost savings.

@@ -25,6 +25,12 @@ npm run demo
 
 Open `/demo.html`. The demo renders the actual sidebar and conversation components with synthetic sessions. It never reads your session directory or calls a model. Requires Node.js 22+.
 
+## 0.1.20 Browse local Kiro CLI history
+
+In **Local → existing workspace → Sessions**, search for `kiro`, a title, or a `sess_…` ID. Select a **KIRO** row to page through the conversation, search the transcript, expand reasoning, and inspect tool calls paired with their results by ID.
+
+Desktop reads `session.json` and `messages.jsonl` under `~/.kiro/sessions/<workspace-hash>/<session-id>/`. It matches actual workspace paths without creating projects, running Kiro, rewriting logs, or treating credits as dollar costs. You can copy a Kiro session ID, but not send, resume, delete, transfer, or export the session from Desktop.
+
 ## 0.1.19 Logical tasks and forked context
 
 Choose a Pi session and switch **Sessions → Tasks** in the sidebar. The selected history branch contains local scopes, nested work, and delegated workers. Choose a node to inspect its summary, history, explicit decisions, files or tool evidence. Entry IDs jump to the transcript; resumed workers keep an attempt selector. Inspection reads records only: no worker launch, model request or context edit.

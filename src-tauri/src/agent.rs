@@ -50,6 +50,7 @@ pub fn send_message(
     message: String,
     on_event: tauri::ipc::Channel<Value>,
 ) -> Result<(), String> {
+    crate::kiro::reject_action(&session_path)?;
     let pi_bin = crate::sessions::resolve_pi_bin().ok_or("pi executable not found")?;
 
     if state.children.lock().unwrap().contains_key(&session_path) {
@@ -115,6 +116,7 @@ pub async fn abort_message(
     state: tauri::State<'_, Arc<AgentState>>,
     session_path: String,
 ) -> Result<(), String> {
+    crate::kiro::reject_action(&session_path)?;
     let child = state.children.lock().unwrap().remove(&session_path);
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(mut c) = child {

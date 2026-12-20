@@ -98,7 +98,8 @@ fn with_branch<T>(
     if generation.is_some_and(|expected| ix.generation != expected) {
         return Err(stale());
     }
-    if !valid_id(&ix.id)
+    if ix.kiro
+        || !valid_id(&ix.id)
         || session.is_some_and(|id| id != ix.id)
         || crate::agy::is_agy_path(&ix.path.to_string_lossy())
         || ix
