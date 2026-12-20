@@ -25,13 +25,15 @@ npm run demo
 
 打开 `/demo.html`，切换主会话和子代理，展开工具调用并试用搜索/过滤。演示仅展示合成记录，不连接本机会话目录，也不调用模型。
 
-## 0.1.18 查看逻辑任务和 Fork 上下文
+## 0.1.19 查看逻辑任务和 Fork 上下文
 
 选中一个 Pi 会话，在侧栏从 **Sessions** 切到 **Tasks**。任务树按当前历史分支显示主会话自己的工作、嵌套任务和派发的 Worker。选中节点可查看摘要、历史、明确记下的决策、文件和工具执行证据，再点条目 ID 跳到原文。重新执行过的 Worker 可以在同一节点下切换查看每次执行的记录。这里只读日志，不启动 Worker、调用模型或改变上下文。
 
 - **Parent** 是派发者，**Source** 是继承上下文的来源。例如主会话派发 B，B 从 A 继承时，Parent 回到主会话，Source 跳到 A 的分叉点。只链接当前项目内能唯一确认的会话；缺失或歧义时不猜测。
 - **Fork** 默认收起继承记录。点按钮展开；搜索也覆盖继承区。收起只影响显示，不会改写历史。顶部 **New usage** 只统计该会话新增的消息、Token 和费用，包括新请求实际产生的缓存读取费。
-- **First request** 展示该会话首个新增助手请求的缓存读取量和它占输入侧 Token 的比例，不等同于服务端 KV 命中率。缺少用量时不拿后续请求代替。
+- **First request** 只看继承区之后的第一个新请求。悬停可查看输入明细。例如 `800 / 1,000 (80.0%)` 表示 1,000 个输入侧 Token 中有 800 个记为缓存读取，不是请求命中率或费用节省比例。显示 `0.0%` 时请核对分子：上游没有返回计数时，Pi 也可能写入零值。日志缺少可用明细则显示 `Cache data unavailable`，不拿第二轮补。
+
+**验证 Fork 首轮缓存**：在 **Tasks → Open worker** 查看 **First request**，再用 **Source** 核对来源。[pi-subagent-durable 0.2.1](https://github.com/roshameow/pi-subagent-durable/blob/main/docs/reference.md#task-tree-fork-and-recall) 修复了默认 Codex 端点上的分叉缓存路由。只更新 Desktop 不会改变模型请求，也不会重算旧日志。
 
 任务树和执行范围依赖 [pi-subagent-durable 0.2.0](https://github.com/roshameow/pi-subagent-durable) 引入的 v1 记录。新版 Viewer 不会补写旧日志。旧会话仍可在 Sessions 查看。用上面的合成演示可试走 **Tasks → Document the task runner → Open worker → Source**，演示的缓存数字为模拟值。
 

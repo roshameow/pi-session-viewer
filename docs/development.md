@@ -4,6 +4,10 @@ Pi coding agent 的桌面端(Tauri v2 + React):浏览全部会话、查看对话
 
 GitHub: https://github.com/roshameow/pi-session-viewer
 
+## 0.1.19 — Reading first-request cache telemetry
+
+`pi-subagent-durable` 0.2.1 changes Codex routing in the worker, not the persisted v1 format. Desktop reads neither request headers nor provider streams. The first new assistant record fixes the sample, even if its usage is missing. A logged `cacheRead: 0` is a valid counter when there are prompt tokens, but a provider adapter may normalize omitted telemetry to zero. It does not prove a server miss. `npm run test:detail` covers a positive share, a recorded zero and an unavailable breakdown. No model calls are needed.
+
 ## 0.1.18 — Durable v1 task inspection (pi-subagent-durable 0.2.0)
 
 - `sessions.rs` resolves the real header after a sync preamble. The v1 header supplies provenance, never a filesystem path or a cache key for the frontend. List rows carry a bounded set of attempt aliases (up to 64). Canonical files win over mirrors. The Tasks and Source links only resolve against the currently validated project inventory.

@@ -21,6 +21,16 @@ export function WorkerContext({
   const inherited = page?.inheritedEntries ?? fork?.inheritedEntryCount ?? 0;
   const first = stats.firstRequest;
   const total = first ? first.input + first.cacheRead + first.cacheWrite : 0;
+  const sample = fork ? "First new request after the fork." : "First request in this worker session.";
+  const cacheHint = first && total
+    ? [
+        sample,
+        `Prompt tokens: ${first.input} input + ${first.cacheWrite} cache write + ${first.cacheRead} cache read.`,
+        first.cacheRead === 0
+          ? "Pi logged zero cache reads. The provider may have omitted the count."
+          : "The percentage is a share of tokens, not a hit rate or cost saving.",
+      ].join(" ")
+    : `${sample} No usable prompt breakdown in the log. Later requests are not substituted.`;
   const parent = parentId ?? fork?.parentSessionId;
   const source = fork && [fork.sourceSessionId, fork.sourceTaskId, fork.sourceEntryId].filter(Boolean).join(" · ");
   return <div className="worker-context">
@@ -38,9 +48,7 @@ export function WorkerContext({
       title={(onOpenSource ? "Open source · " : "Source unavailable or ambiguous in this project · ") + source}>
       Source · {sourceTitle || fork.sourceSessionId.slice(0, 8)}{fork.sourceEntryId && " / " + fork.sourceEntryId.slice(0, 8)}{onOpenSource && " ↗"}
     </button>}
-    <span className="worker-cache" title={first && total
-      ? `Share of the first request's prompt tokens reported as cache reads. Input ${first.input} + cache write ${first.cacheWrite} + cache read ${first.cacheRead}. Not a server hit rate.`
-      : "Prompt and cache counters were not both reported for the first assistant message."}>
+    <span className="worker-cache" title={cacheHint}>
       First request · {first && total
         ? <>Cache read <b>{first.cacheRead.toLocaleString()}</b> / {total.toLocaleString()} ({(100 * first.cacheRead / total).toFixed(1)}%)</>
         : "Cache data unavailable"}

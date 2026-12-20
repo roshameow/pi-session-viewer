@@ -104,6 +104,7 @@ try {
   assert.equal(mounted.length,0,'mounting an external link must not clear the anchor');
   assert.match(renderToStaticMarkup(tree),/Fork point · Worker history/);
   assert.match(renderToStaticMarkup(tree),/60\.0%/);
+  assert.match(renderToStaticMarkup(tree),/First new request after the fork.*not a hit rate or cost saving/);
   const workerContext = () => nodes(tree).find(n=>n.type?.name==='WorkerContext').props;
   workerContext().onToggle();assert.equal(mounted[0].includeInherited,false);
   assert.equal(mounted[0].branchLeafId,'own');
@@ -117,6 +118,17 @@ try {
   assert.equal(joined.page.inheritedReturned,2);
   assert.equal(joined.entries[2].id,'own');
   console.log('PASS direct anchor mount, first-prompt cache share, prefix toggle, boundary and paged inherited counts');
+
+  for (const [firstRequest, expected, explanation] of [
+    [{input:90,cacheRead:0,cacheWrite:10}, /\(0\.0%\)/, /Pi logged zero cache reads/],
+    [null, /Cache data unavailable/, /Later requests are not substituted/],
+  ]) {
+    setup({detail:{...fresh,stats:{...fresh.stats,firstRequest}},liveBlocks:[],running:false,preview:true});
+    const html = renderToStaticMarkup(tree);
+    assert.match(html,expected);
+    assert.match(html,explanation);
+  }
+  console.log('PASS first-request help distinguishes a recorded zero from unavailable counters');
 
   // Giant bodies are server-matched even when the page preview omits the needle.
   const previewEntry={...entry('giant','toolResult'),toolCallId:'tool-1',toolName:'codemode',bodyRef:{generation:'fixture-g1',entryId:'giant',byteLength:52*1024*1024,recordOffset:123,preview:true}};

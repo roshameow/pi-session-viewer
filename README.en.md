@@ -25,13 +25,15 @@ npm run demo
 
 Open `/demo.html`. The demo renders the actual sidebar and conversation components with synthetic sessions. It never reads your session directory or calls a model. Requires Node.js 22+.
 
-## 0.1.18 Logical tasks and forked context
+## 0.1.19 Logical tasks and forked context
 
 Choose a Pi session and switch **Sessions → Tasks** in the sidebar. The selected history branch contains local scopes, nested work, and delegated workers. Choose a node to inspect its summary, history, explicit decisions, files or tool evidence. Entry IDs jump to the transcript; resumed workers keep an attempt selector. Inspection reads records only: no worker launch, model request or context edit.
 
 - **Parent** is the dispatcher. **Source** is the conversation that supplied the inherited context. If Main launches B from A, Parent opens Main and Source opens A at the recorded fork point. Links require an unambiguous session in the current project.
 - **Fork** expands copied history, folded by default but searchable. **New usage** excludes copied messages, tokens and cost, not the cache-read charges on new requests.
-- **First request** shows reported cache reads and their share of the first new assistant request's prompt tokens. This is not a server KV hit rate. Missing telemetry is not inferred from later replies.
+- **First request** looks only at the first new request after copied history. Hover for the breakdown. For example, `800 / 1,000 (80.0%)` means 800 prompt tokens were logged as cache reads, not an 80% request hit rate or cost saving. Check the numerator: Pi can log zero when the provider omits the count. Without a usable breakdown, the viewer shows `Cache data unavailable` rather than borrowing a later request.
+
+**Checking fork reuse:** Open **Tasks → Open worker**, inspect **First request**, and check **Source**. [pi-subagent-durable 0.2.1](https://github.com/roshameow/pi-subagent-durable/blob/main/docs/reference.md#task-tree-fork-and-recall) fixes cache routing for supported Codex requests. Updating Desktop alone cannot change model requests or repair historical usage records.
 
 Task and run boundaries require v1 records introduced by [pi-subagent-durable 0.2.0](https://github.com/roshameow/pi-subagent-durable). No historical markers are backfilled. Older sessions remain browsable under Sessions. In the synthetic demo try **Tasks → Document the task runner → Open worker → Source**. Cache figures there are simulated.
 

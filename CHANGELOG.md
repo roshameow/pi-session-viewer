@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.19 — 2026-12-20
+
+- Clarify **First request** in the worker tooltip and docs: a fork starts counting after copied history. Distinguish a logged zero from unavailable counters. The percentage describes prompt tokens, not cost savings.
+- Document compatibility with `pi-subagent-durable` 0.2.1. The plugin handles Codex cache routing; Desktop still reads the same v1 records. No migration or accounting changes.
+
 ## 0.1.18 — 2026-12-20
 
 - Add an on-demand, read-only Tasks view for `pi-subagent-durable` 0.2.0 (v1 session records). Replay the selected branch, preserve reopened intervals and worker attempts, and inspect bounded excerpts with entry jumps.
