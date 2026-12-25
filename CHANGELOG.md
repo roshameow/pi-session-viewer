@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.22 — 2026-12-25
+
+- Add **Copy path** to the sidebar right-click menus. A project copies its working directory and a session copies its transcript file path. Copy path stays available on remote sources: a project copies the working directory on the remote host and a session copies its local cache path.
+- Open the project menu even where Finder is unavailable (the demo shows only Copy path), and close it when the source changes. Keep the longer session menu inside the window when it opens near the bottom edge.
+
 ## 0.1.21 — 2026-12-25
 
 - Add **Open in Finder** to the sidebar right-click menus. On a project it opens the working directory in a Finder window. On a session (main or subagent; Pi, AGY or Kiro) it selects the transcript file in Finder. The Menu key and Shift+F10 open the same menus.

@@ -113,6 +113,85 @@ try {
   local.render({ remoteHost: 'mini-fixture' });
   assert.doesNotMatch(local.html, /aria-label="Transfer destination"/);
   console.log('PASS transfer host choices dispatch only the explicit destination and clear on source switch');
+
+  // Project/session right-click menus: Finder callbacks get the listed key or
+  // path, Copy path writes the displayed path, and only one menu is open.
+  const copied = [];
+  Object.defineProperty(globalThis, 'navigator', { configurable: true,
+    value: { clipboard: { writeText: async value => { copied.push(value); } } } });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const listedProject = { key: '-fixture-', cwd: '/fixture', sessionCount: 1, subagentCount: 0,
+    updatedAt: 0, runningCount: 0, rmuxCount: 0, termCount: 0 };
+  const projectRow = f => f.elements().find(n => n.type === 'button'
+    && n.props.className?.startsWith('project-item') && n.props.onContextMenu);
+  const menuButton = (f, label) => f.elements().find(n => n.type === 'button' && text(n) === label);
+  const openMenus = f => (f.html.match(/class="ctx-menu"/g) ?? []).length;
+  const openProjectMenu = f => {
+    projectRow(f).props.onContextMenu({ preventDefault() {}, clientX: 40, clientY: 60 }); return f.render();
+  };
+  const openSessionMenu = f => {
+    f.rows()[0].props.onContextMenu({ preventDefault() {}, clientX: 180, clientY: 300 }); return f.render();
+  };
+  const revealed = [];
+  const menus = fixture([session(7)], { projects: [listedProject],
+    onRevealProject: key => revealed.push(['project', key]),
+    onRevealSession: target => revealed.push(['session', target]) });
+  assert.match(projectRow(menus).props.title, /^\/fixture\n\(right-click for options\)$/);
+  openProjectMenu(menus);
+  assert.equal(openMenus(menus), 1);
+  assert.equal(menuButton(menus, '⧉ Copy path').props.title, '/fixture');
+  menus.click('⧉ Copy path');
+  assert.deepEqual(copied, ['/fixture']);
+  await settle(); menus.render();
+  assert.equal(openMenus(menus), 0, 'Copy path closes the project menu');
+  openProjectMenu(menus).click('⌕ Open in Finder');
+  assert.deepEqual(revealed, [['project', '-fixture-']]);
+  assert.equal(openMenus(menus), 0, 'Open in Finder closes the project menu');
+  openSessionMenu(menus);
+  assert.equal(menuButton(menus, '⧉ Copy path').props.title, '/fixture/7.jsonl');
+  menus.click('⧉ Copy path');
+  await settle(); menus.render();
+  assert.equal(openMenus(menus), 0, 'Copy path closes the session menu');
+  openSessionMenu(menus).click('⧉ Copy session id');
+  await settle(); menus.render();
+  assert.deepEqual(copied, ['/fixture', '/fixture/7.jsonl', 'uuid-7']);
+  openSessionMenu(menus).click('⌕ Open in Finder');
+  assert.deepEqual(revealed, [['project', '-fixture-'], ['session', '/fixture/7.jsonl']]);
+  openProjectMenu(menus); openSessionMenu(menus);
+  assert.equal(openMenus(menus), 1);
+  assert.ok(menuButton(menus, '⧉ Copy session id'), 'session menu replaces the project menu');
+  openProjectMenu(menus);
+  assert.equal(openMenus(menus), 1);
+  assert.equal(menuButton(menus, '⧉ Copy session id'), undefined, 'project menu replaces the session menu');
+  menus.render({ remoteHost: 'remote-fixture' });
+  assert.equal(openMenus(menus), 0, 'source switch closes the project menu');
+
+  // Without Finder callbacks (the demo) both menus still offer Copy path.
+  const keyboard = fixture([session(8)], { projects: [listedProject] });
+  projectRow(keyboard).props.onKeyDown({ key: 'ContextMenu', shiftKey: false, preventDefault() {},
+    currentTarget: { getBoundingClientRect: () => ({ left: 12, bottom: 34 }) } });
+  keyboard.render();
+  assert.match(keyboard.html, /class="ctx-menu" style="left:12px;top:34px"/);
+  assert.ok(menuButton(keyboard, '⧉ Copy path'));
+  assert.equal(menuButton(keyboard, '⌕ Open in Finder'), undefined);
+  openSessionMenu(keyboard);
+  assert.ok(menuButton(keyboard, '⧉ Copy path'));
+  assert.equal(menuButton(keyboard, '⌕ Open in Finder'), undefined);
+
+  // Remote: Finder is disabled, copying the displayed path still works.
+  const remote = fixture([session(9)], { projects: [listedProject], remoteHost: 'remote-fixture',
+    onRevealProject: () => assert.fail('remote project Finder'),
+    onRevealSession: () => assert.fail('remote session Finder') });
+  openProjectMenu(remote);
+  assert.equal(menuButton(remote, '⌕ Open in Finder').props.disabled, true);
+  assert.notEqual(menuButton(remote, '⧉ Copy path').props.disabled, true);
+  remote.click('⧉ Copy path');
+  await settle(); remote.render();
+  openSessionMenu(remote);
+  assert.equal(menuButton(remote, '⌕ Open in Finder').props.disabled, true);
+  remote.click('⧉ Copy path');
+  assert.deepEqual(copied.slice(-2), ['/fixture', '/fixture/9.jsonl']);
+  console.log('PASS project/session menus: Open in Finder, Copy path, keyboard opening, remote and one menu at a time');
   const warming = fixture([session(1)], { loadingSessions: true });
   assert.equal(warming.rows().length, 1, 'refresh must not hide listed sessions');
   assert.match(warming.html, /Showing recent list · refreshing/);

@@ -15,6 +15,14 @@ function relTime(epochSec: number): string {
   return new Date(epochSec * 1000).toLocaleDateString();
 }
 
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    /* clipboard may be unavailable */
+  }
+}
+
 function projectName(cwd: string): string {
   const parts = cwd.split("/").filter(Boolean);
   return parts.length ? parts[parts.length - 1] : cwd;
@@ -225,7 +233,7 @@ export const Sidebar = React.memo(function Sidebar({
   const transferToggle = useRef<HTMLButtonElement>(null);
   const [confirmingKill, setConfirmingKill] = useState(false);
   const [remoteMenu, setRemoteMenu] = useState(false);
-  const [projectMenu, setProjectMenu] = useState<{ x: number; y: number; p: Project } | null>(null);
+  const [projectMenu, setProjectMenu] = useScopedState<{ x: number; y: number; p: Project } | null>(sourceScope, () => null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
 
   // close the context menu on outside left-click / Escape
@@ -251,7 +259,7 @@ export const Sidebar = React.memo(function Sidebar({
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKey);
     };
-  }, [ctxMenu, remoteMenu, projectMenu, transferMenu, setCtxMenu, setTransferMenu]);
+  }, [ctxMenu, remoteMenu, projectMenu, transferMenu, setCtxMenu, setProjectMenu, setTransferMenu]);
 
   // resizable sidebar width (persisted)
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
@@ -517,19 +525,18 @@ export const Sidebar = React.memo(function Sidebar({
                 className={`project-item ${selectedProject === p.key ? "selected" : ""}`}
                 onClick={() => onSelectProject(p)}
                 onContextMenu={(e) => {
-                  if (!onRevealProject) return;
                   e.preventDefault();
                   setCtxMenu(null);
                   setProjectMenu({ x: e.clientX, y: e.clientY, p });
                 }}
                 onKeyDown={(e) => {
-                  if (!onRevealProject || !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return;
+                  if (!(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return;
                   e.preventDefault();
                   const rect = e.currentTarget.getBoundingClientRect();
                   setCtxMenu(null);
                   setProjectMenu({ x: rect.left, y: rect.bottom, p });
                 }}
-                title={onRevealProject ? `${p.cwd}\n(right-click for options)` : p.cwd}
+                title={`${p.cwd}\n(right-click for options)`}
               >
 
                 <span className="project-name">{projectName(p.cwd)}</span>
@@ -769,17 +776,27 @@ export const Sidebar = React.memo(function Sidebar({
           onClick={(e) => e.stopPropagation()}
         >
           <div className="ctx-title" title={projectMenu.p.cwd}>{projectName(projectMenu.p.cwd)}</div>
-          <button
+          {onRevealProject && <button
             className="ctx-item"
             disabled={!!remoteHost}
             title={remoteHost ? "Unavailable for remote sources" : projectMenu.p.cwd}
             onClick={() => {
               const key = projectMenu.p.key;
               setProjectMenu(null);
-              onRevealProject?.(key);
+              onRevealProject(key);
             }}
           >
             <span>⌕</span> Open in Finder
+          </button>}
+          <button
+            className="ctx-item"
+            title={projectMenu.p.cwd}
+            onClick={async () => {
+              await copyText(projectMenu.p.cwd);
+              setProjectMenu(null);
+            }}
+          >
+            <span>⧉</span> Copy path
           </button>
         </div>
       )}
@@ -790,7 +807,7 @@ export const Sidebar = React.memo(function Sidebar({
           className="ctx-menu"
           style={{
             left: Math.max(4, Math.min(ctxMenu.x, window.innerWidth - 288)),
-            top: Math.max(4, Math.min(ctxMenu.y, window.innerHeight - (transferMenu ? 340 : 260))),
+            top: Math.max(4, Math.min(ctxMenu.y, window.innerHeight - (transferMenu ? 400 : 320))),
           }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -822,15 +839,21 @@ export const Sidebar = React.memo(function Sidebar({
           <button
             className="ctx-item"
             onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(ctxMenu.s.id);
-              } catch {
-                /* clipboard may be unavailable */
-              }
+              await copyText(ctxMenu.s.id);
               setCtxMenu(null);
             }}
           >
             <span>⧉</span> Copy session id
+          </button>
+          <button
+            className="ctx-item"
+            title={ctxMenu.s.path}
+            onClick={async () => {
+              await copyText(ctxMenu.s.path);
+              setCtxMenu(null);
+            }}
+          >
+            <span>⧉</span> Copy path
           </button>
           {ctxMenu.s.engine !== "kiro" && ctxMenu.s.inRmux && ctxMenu.s.rmuxAttached && !ctxMenu.s.rmuxDead && (
             <button

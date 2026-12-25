@@ -25,11 +25,11 @@ npm run demo
 
 Open `/demo.html`. The demo renders the actual sidebar and conversation components with synthetic sessions. It never reads your session directory or calls a model. Requires Node.js 22+.
 
-## 0.1.21 Open projects and sessions in Finder
+## 0.1.22 Open in Finder or copy paths from the sidebar
 
-Right-click a project in the sidebar and choose **Open in Finder** to open its working directory. On a session (main or subagent; Pi, AGY or Kiro), the same item selects its transcript file in Finder. The Menu key or Shift+F10 opens the same menus from the keyboard.
+Right-click a project in the sidebar: **Open in Finder** opens its working directory and **Copy path** copies that directory's path. On a session (main or subagent; Pi, AGY or Kiro), **Open in Finder** selects its transcript file in Finder and **Copy path** copies the file's path. The Menu key or Shift+F10 opens the same menus from the keyboard.
 
-Desktop looks the path up in its current project and session lists rather than accepting a path from the UI, and always opens folders in Finder instead of the default handler. The item is disabled for remote sources. A missing folder or file shows an error.
+For Open in Finder, Desktop looks the path up in its current project and session lists rather than accepting a path from the UI, and always opens folders in Finder instead of the default handler. A missing folder or file shows an error. On a remote source Open in Finder is disabled, but Copy path still works: a project copies its working directory on the remote host, and a session copies the path of its local cache copy under `~/.pi/remote/<host>/agent/`.
 
 ## 0.1.20 Browse local Kiro CLI history
 

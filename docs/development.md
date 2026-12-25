@@ -4,6 +4,12 @@ Pi coding agent 的桌面端(Tauri v2 + React):浏览全部会话、查看对话
 
 GitHub: https://github.com/roshameow/pi-session-viewer
 
+## 0.1.22 — Sidebar Copy path
+
+- **Copy path** writes the displayed `Project.cwd` or `SessionMeta.path` with the same `navigator.clipboard.writeText` call as **Copy session id**. It makes no IPC call and does not read the file. On a remote source the session path is the local cache under `~/.pi/remote/<host>/agent/`.
+- The project menu is scoped to the source like the session menu and no longer requires `onRevealProject`. The session menu's bottom clamp allows for the two added items.
+- `node scripts/test-sidebar-paging.mjs` covers both menus: Finder callbacks, copied text, keyboard opening, remote disabling, closing on source switch and one menu at a time.
+
 ## 0.1.21 — Sidebar Finder actions
 
 - `finder_reveal.rs` adds `reveal_project_in_finder(projectKey)` and `reveal_session_in_finder(projectKey, sessionPath)`. Each runs inside one captured source, refuses remote sources, and resolves its target through `list_projects` / `list_sessions` membership instead of trusting a renderer path.
@@ -42,7 +48,7 @@ CARGO_BUILD_JOBS=1 PATH="$HOME/.cargo/bin:$PATH" cargo test --offline --locked -
 - 🟢 **运行状态 chip**(每会话):`● rmux` 已附着 / `○ rmux` 分离 / `ended rmux` worker 已结束但 shell 留存 / `? rmux` Agent 身份未知 / `✕ rmux` pane 已退出 / `● term` 在终端窗口里跑 — **运行状态与位置解耦**:空闲的 rmux 显示位置 chip 但不显示 running
 - ⚡ **rmux 集成**:Attach(附着)、右键 Detach(rmux 内 `Ctrl+G` 或关标签页)、Open TUI(在现有 Terminal 窗口开**标签页**,而不是新窗口)
 - ⚙️ **Config 面板**:MCP 服务器 / Agents(全局 + 项目级 `.pi/agents`)/ Skills(全局 + 项目级)
-- 📤 导出 HTML、右键删除会话、右键在 Finder 中打开项目目录或会话文件、搜索、可拖拽侧边栏、toast
+- 📤 导出 HTML、右键删除会话、右键在 Finder 中打开项目目录或会话文件、复制其路径、搜索、可拖拽侧边栏、toast
 
 本机、Mac 和 Windows/WSL 的远程浏览及转移入口见[多台远程主机](remote-sources.md)。
 
