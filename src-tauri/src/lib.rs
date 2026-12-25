@@ -4,6 +4,7 @@ mod agy_history;
 mod kiro;
 mod config;
 mod data_access;
+mod finder_reveal;
 mod local_links;
 mod web_links;
 mod remote;
@@ -889,6 +890,8 @@ pub fn run() {
             local_links::reveal_local_file,
             web_links::open_web_url,
             web_links::reveal_web_url,
+            finder_reveal::reveal_project_in_finder,
+            finder_reveal::reveal_session_in_finder,
             open_in_terminal,
             attach_session,
             detach_from_rmux,

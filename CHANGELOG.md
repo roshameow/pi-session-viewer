@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.21 — 2026-12-25
+
+- Add **Open in Finder** to the sidebar right-click menus. On a project it opens the working directory in a Finder window. On a session (main or subagent; Pi, AGY or Kiro) it selects the transcript file in Finder. The Menu key and Shift+F10 open the same menus.
+- Resolve the target in the backend from the current project and session lists instead of accepting a path from the UI. Folders always open in Finder, never with the default handler. The item is disabled for remote sources, and a missing folder or file shows an error.
+
 ## 0.1.20 — 2026-12-20
 
 - Read local Kiro CLI history in **Sessions** for matching existing workspaces. Search by title, session ID or `kiro`; page through messages, reasoning, tool calls and results paired by ID.

@@ -167,6 +167,8 @@ export const Sidebar = React.memo(function Sidebar({
   onSelectSession,
   onRefresh,
   onOpenTerminal,
+  onRevealProject,
+  onRevealSession,
   onDeleteSession,
   onDetachFromRmux,
   onKillRmuxSession,
@@ -192,6 +194,8 @@ export const Sidebar = React.memo(function Sidebar({
   onSelectSession: (s: SessionMeta) => void;
   onRefresh: () => void;
   onOpenTerminal: (path: string) => void;
+  onRevealProject?: (projectKey: string) => void;
+  onRevealSession?: (path: string) => void;
   onDeleteSession: (path: string) => Promise<void> | void;
   onDetachFromRmux: (path: string) => Promise<void> | void;
   onKillRmuxSession: (path: string) => Promise<void> | void;
@@ -221,13 +225,15 @@ export const Sidebar = React.memo(function Sidebar({
   const transferToggle = useRef<HTMLButtonElement>(null);
   const [confirmingKill, setConfirmingKill] = useState(false);
   const [remoteMenu, setRemoteMenu] = useState(false);
+  const [projectMenu, setProjectMenu] = useState<{ x: number; y: number; p: Project } | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
 
   // close the context menu on outside left-click / Escape
   useEffect(() => {
-    if (!ctxMenu && !remoteMenu) return;
+    if (!ctxMenu && !remoteMenu && !projectMenu) return;
     const close = () => {
       setCtxMenu(null);
+      setProjectMenu(null);
       setConfirmingKill(false);
       setTransferMenu(false);
       setRemoteMenu(false);
@@ -245,7 +251,7 @@ export const Sidebar = React.memo(function Sidebar({
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKey);
     };
-  }, [ctxMenu, remoteMenu, transferMenu, setCtxMenu, setTransferMenu]);
+  }, [ctxMenu, remoteMenu, projectMenu, transferMenu, setCtxMenu, setTransferMenu]);
 
   // resizable sidebar width (persisted)
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
@@ -510,6 +516,20 @@ export const Sidebar = React.memo(function Sidebar({
                 key={p.key}
                 className={`project-item ${selectedProject === p.key ? "selected" : ""}`}
                 onClick={() => onSelectProject(p)}
+                onContextMenu={(e) => {
+                  if (!onRevealProject) return;
+                  e.preventDefault();
+                  setCtxMenu(null);
+                  setProjectMenu({ x: e.clientX, y: e.clientY, p });
+                }}
+                onKeyDown={(e) => {
+                  if (!onRevealProject || !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return;
+                  e.preventDefault();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setCtxMenu(null);
+                  setProjectMenu({ x: rect.left, y: rect.bottom, p });
+                }}
+                title={onRevealProject ? `${p.cwd}\n(right-click for options)` : p.cwd}
               >
 
                 <span className="project-name">{projectName(p.cwd)}</span>
@@ -577,6 +597,7 @@ export const Sidebar = React.memo(function Sidebar({
                     onContextMenu={(s, x, y) => {
                       setConfirmingDelete(false);
                       setTransferMenu(false);
+                      setProjectMenu(null);
                       setCtxMenu({ x, y, s });
                     }} />
                   {selectedSession.isSubagent && <div className="subagent-parent">
@@ -631,6 +652,7 @@ export const Sidebar = React.memo(function Sidebar({
                         onContextMenu={(s, x, y) => {
                           setConfirmingDelete(false);
                           setTransferMenu(false);
+                          setProjectMenu(null);
                           setCtxMenu({ x, y, s });
                         }}
                       />
@@ -662,6 +684,7 @@ export const Sidebar = React.memo(function Sidebar({
                                 onSelect={onSelectSession}
                                 onContextMenu={(sub, x, y) => {
                                   setConfirmingDelete(false);
+                                  setProjectMenu(null);
                                   setCtxMenu({ x, y, s: sub });
                                 }}
                                 justFinished={justFinishedFn(sub.path)}
@@ -710,6 +733,7 @@ export const Sidebar = React.memo(function Sidebar({
                           setConfirmingDelete(false);
                           setConfirmingKill(false);
                           setTransferMenu(false);
+                          setProjectMenu(null);
                           setCtxMenu({ x, y, s });
                         }}
                         justFinished={justFinishedFn(s.path)}
@@ -731,6 +755,32 @@ export const Sidebar = React.memo(function Sidebar({
               )}
             </>
           )}
+        </div>
+      )}
+
+      {/* project right-click menu */}
+      {projectMenu && (
+        <div
+          className="ctx-menu"
+          style={{
+            left: Math.max(4, Math.min(projectMenu.x, window.innerWidth - 288)),
+            top: Math.max(4, Math.min(projectMenu.y, window.innerHeight - 120)),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="ctx-title" title={projectMenu.p.cwd}>{projectName(projectMenu.p.cwd)}</div>
+          <button
+            className="ctx-item"
+            disabled={!!remoteHost}
+            title={remoteHost ? "Unavailable for remote sources" : projectMenu.p.cwd}
+            onClick={() => {
+              const key = projectMenu.p.key;
+              setProjectMenu(null);
+              onRevealProject?.(key);
+            }}
+          >
+            <span>⌕</span> Open in Finder
+          </button>
         </div>
       )}
 
@@ -756,6 +806,18 @@ export const Sidebar = React.memo(function Sidebar({
             }}
           >
             <span>⛭</span> {ctxMenu.s.engine === "agy" ? "Open in agy TUI (terminal)" : "Open in pi TUI (terminal)"}
+          </button>}
+          {onRevealSession && <button
+            className="ctx-item"
+            disabled={!!remoteHost}
+            title={remoteHost ? "Unavailable for remote sources" : ctxMenu.s.path}
+            onClick={() => {
+              const path = ctxMenu.s.path;
+              setCtxMenu(null);
+              onRevealSession(path);
+            }}
+          >
+            <span>⌕</span> Open in Finder
           </button>}
           <button
             className="ctx-item"

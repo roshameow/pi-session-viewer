@@ -681,6 +681,17 @@ export default function App() {
     const token = sequenceRef.current.capture("project");
     if (valid(token) && sessionPathsRef.current.has(path)) api.openInTerminal(path).catch(e => { if (valid(token)) setError(String(e)); });
   }, [valid]);
+  const onRevealProject = useCallback((projectKey: string) => {
+    const token = sequenceRef.current.capture();
+    if (!valid(token) || sourceRef.current) return;
+    api.revealProjectInFinder(projectKey).catch(e => { if (valid(token)) setError(String(e)); });
+  }, [valid]);
+  const onRevealSession = useCallback((path: string) => {
+    const token = sequenceRef.current.capture("project");
+    const projectKey = projectRef.current;
+    if (!valid(token) || sourceRef.current || !projectKey || !sessionPathsRef.current.has(path)) return;
+    api.revealSessionInFinder(projectKey, path).catch(e => { if (valid(token)) setError(String(e)); });
+  }, [valid]);
   const onDetachFromRmux = useCallback((path: string) => performAction(path, api.detachFromRmux), [performAction]);
   const onKillRmuxSession = useCallback((path: string) => performAction(path, api.killRmuxSession), [performAction]);
   const onDeleteSession = useCallback((path: string) => performAction(path, api.deleteSession, true), [performAction]);
@@ -822,6 +833,8 @@ export default function App() {
         showDataAccess={showDataAccess}
         finishedAt={finishedAt}
         onOpenTerminal={onOpenTerminal}
+        onRevealProject={onRevealProject}
+        onRevealSession={onRevealSession}
         onDetachFromRmux={onDetachFromRmux}
         onKillRmuxSession={onKillRmuxSession}
         onDeleteSession={onDeleteSession}

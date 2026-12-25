@@ -30,6 +30,9 @@ export const api = {
   revealWebUrl: (url: string, sessionPath: string) => invoke<string>("reveal_web_url", { url, sessionPath }),
   openLocalFile: (href: string, sessionPath: string) => invoke<string>("open_local_file", { href, sessionPath }),
   revealLocalFile: (href: string, sessionPath: string) => invoke<string>("reveal_local_file", { href, sessionPath }),
+  revealProjectInFinder: (projectKey: string) => invoke<string>("reveal_project_in_finder", { projectKey }),
+  revealSessionInFinder: (projectKey: string, sessionPath: string) =>
+    invoke<string>("reveal_session_in_finder", { projectKey, sessionPath }),
   openInTerminal: (path: string) => invoke<string>("open_in_terminal", { sessionPath: path }),
   attachSession: (path: string) => invoke<string>("attach_session", { sessionPath: path }),
   detachFromRmux: (path: string) => invoke<void>("detach_from_rmux", { sessionPath: path }),

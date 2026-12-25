@@ -25,6 +25,12 @@ npm run demo
 
 Open `/demo.html`. The demo renders the actual sidebar and conversation components with synthetic sessions. It never reads your session directory or calls a model. Requires Node.js 22+.
 
+## 0.1.21 Open projects and sessions in Finder
+
+Right-click a project in the sidebar and choose **Open in Finder** to open its working directory. On a session (main or subagent; Pi, AGY or Kiro), the same item selects its transcript file in Finder. The Menu key or Shift+F10 opens the same menus from the keyboard.
+
+Desktop looks the path up in its current project and session lists rather than accepting a path from the UI, and always opens folders in Finder instead of the default handler. The item is disabled for remote sources. A missing folder or file shows an error.
+
 ## 0.1.20 Browse local Kiro CLI history
 
 In **Local → existing workspace → Sessions**, search for `kiro`, a title, or a `sess_…` ID. Select a **KIRO** row to page through the conversation, search the transcript, expand reasoning, and inspect tool calls paired with their results by ID.
